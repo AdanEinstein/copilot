@@ -260,10 +260,15 @@ fn start(app: &AppHandle) -> Result<()> {
         let (rx, segments, models, emitter) = (bus.subscribe(), Arc::new(Mutex::new(Vec::new())), st.models.clone(), app.clone());
         let (out, model) = (segments.clone(), cfg.stt_model.clone());
         let worker = std::thread::spawn(move || {
-            stt::Transcriber::new(&models, &model)?.run(rx, |s| {
-                let _ = emitter.emit("live-segment", json!({ "secs": s.start as u64, "speaker": speaker(s.track), "text": s.text }));
-                out.lock().unwrap().push(s);
-            })
+            // O `Transcriber` morre dentro do `and_then`: só depois disso há memória a devolver.
+            let done = stt::Transcriber::new(&models, &model).and_then(|t| {
+                t.run(rx, |s| {
+                    let _ = emitter.emit("live-segment", json!({ "secs": s.start as u64, "speaker": speaker(s.track), "text": s.text }));
+                    out.lock().unwrap().push(s);
+                })
+            });
+            release_memory();
+            done
         });
         Live { segments, worker }
     });
@@ -524,6 +529,15 @@ unsafe extern "C" {
     fn malloc_trim(pad: usize) -> i32;
 }
 
+/// A glibc segura a memória que o modelo liberou (medido: +180 MB em repouso
+/// depois de uma reunião). Devolve ao sistema.
+fn release_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        malloc_trim(0);
+    }
+}
+
 /// Marca, na pasta da sessão, que a nota existe (guarda o caminho dela). Sem o marcador o
 /// áudio nunca é apagado sozinho e a sessão aparece em `sessions_pending`.
 const NOTE_MARKER: &str = "nota.txt";
@@ -552,18 +566,12 @@ fn process(app: &AppHandle, rec: Recording) -> Result<(String, Option<String>)> 
             let transcriber = stt::Transcriber::new(&st.models, &cfg.stt_model)?;
             let mut segments = Vec::new();
             for track in Track::ALL.into_iter().filter(|t| dir.join(t.file()).exists()) {
-                let chunks: Vec<_> = audio::read_wav(&dir.join(track.file()), track)?.collect();
-                transcriber.run(chunks, |s| segments.push(s))?;
+                transcriber.run(audio::read_wav(&dir.join(track.file()), track)?, |s| segments.push(s))?;
             }
             segments
         }
     };
-    // A glibc segura a memória que o modelo liberou (medido: +180 MB em repouso
-    // depois de uma reunião). Devolve ao sistema.
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    unsafe {
-        malloc_trim(0);
-    }
+    release_memory();
     let lines: Vec<Line> = stt::merge(segments)
         .into_iter()
         .enumerate()
