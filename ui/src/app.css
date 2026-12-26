@@ -8,6 +8,7 @@
   --line: light-dark(#e3e1dc, #34373b);
   --accent: light-dark(#2f5fd0, #8ab0ff);
   --rec: #dc2626;
+  --error: light-dark(#dc2626, #f87171); /* só texto: o --rec não tem contraste no escuro */
   --hit: light-dark(#fff3c4, #4a3f12);
   font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
 }
@@ -167,7 +168,7 @@ header {
 
 .state.error,
 .banner.error {
-  color: var(--rec);
+  color: var(--error);
 }
 
 .banner {
@@ -359,7 +360,7 @@ aside form {
 
 .settings .error {
   justify-content: flex-start;
-  color: var(--rec);
+  color: var(--error);
   overflow-wrap: anywhere;
 }
 
@@ -411,7 +412,7 @@ aside form {
 }
 
 .panel .error {
-  color: var(--rec);
+  color: var(--error);
 }
 
 .panel form {
