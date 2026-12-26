@@ -361,6 +361,9 @@ fn start(app: &AppHandle) -> Result<()> {
     *session = Some(Session { capture, dir, started, writer, live, actions: Arc::default(), screens, began, heard, paused, stopped });
     // Ainda com `session`: um "parar" logo em seguida não pode ter o status dele coberto por este.
     set_status(app, "recording", None, None);
+    if has_live && !stt::is_ready(&st.models, &cfg.stt_model) {
+        notice(app, "Baixando o modelo de transcrição (~640 MB). A gravação continua; as falas aparecem quando o download terminar.".into());
+    }
     drop(session);
     if has_live {
         show_panel(app);
@@ -591,7 +594,8 @@ fn process(app: &AppHandle, rec: Recording) -> Result<(String, Option<String>)> 
     let st = app.state::<State>();
     let cfg = st.cfg.lock().unwrap().clone();
     let (dir, started) = (&rec.dir, rec.started);
-    set_status(app, "transcribing", None, None);
+    let download = rec.segments.is_none() && !stt::is_ready(&st.models, &cfg.stt_model);
+    set_status(app, "transcribing", download.then(|| "Baixando o modelo de transcrição (~640 MB)…".into()), None);
 
     let duration_min = wav_minutes(dir);
     let segments = match rec.segments {
@@ -1075,6 +1079,8 @@ pub(crate) fn apply_config(app: &AppHandle, mut config: Config) -> Result<Vec<St
     if !Path::new(&config.notes_dir).is_absolute() {
         bail!("use o caminho completo da pasta das notas");
     }
+    // Nome errado apareceria só na hora de transcrever, com a reunião já acabada.
+    stt::check_model(&config.stt_model)?;
     // Abre a pasta nova antes de gravar: caminho inválido não vira configuração.
     let store = Store::open(Path::new(&config.notes_dir), &st.data.join("index.sqlite"))?;
     // Grava ao lado e renomeia: uma queda no meio não deixa a configuração pela metade.
