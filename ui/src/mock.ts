@@ -56,8 +56,11 @@ const all = [{ path, ...note }, older];
 mockIPC(
   async (cmd, args) => {
     switch (cmd) {
-      case "plugin:app|version":
-        return "0.0.1"; // menor que qualquer release: o aviso de versão nova aparece
+      case "update_check":
+        return "9.9.9"; // o aviso de versão nova aparece
+      case "update_install":
+        await wait(4000);
+        throw "Atualização de mentira: no navegador não há o que instalar.";
       case "status":
         return { state: current, message: null, note: null, elapsed_secs: secs };
       case "sessions_pending":

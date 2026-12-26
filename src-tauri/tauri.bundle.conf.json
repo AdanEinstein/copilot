@@ -1,6 +1,7 @@
 {
   "bundle": {
     "externalBin": ["binaries/copilot-agent"],
+    "createUpdaterArtifacts": true,
     "macOS": { "signingIdentity": "-" }
   }
 }

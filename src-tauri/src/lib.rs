@@ -26,6 +26,7 @@ use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Listener, Manager, RunEvent, Wry};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_updater::UpdaterExt;
 
 const WEEKDAYS: [&str; 7] = ["segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sábado", "domingo"];
 
@@ -953,6 +954,45 @@ fn block_read(app: AppHandle, path: String, block: String) -> Cmd<String> {
     app.state::<State>().store.lock().unwrap().read(&path, Some(&block), 2).map_err(text)
 }
 
+/// O atualizador, ou `None` quando não há o que atualizar: só um app instalado por pacote (instalador do
+/// Windows, `.app`, AppImage, `.deb`) sabe se trocar; um binário aberto de `target/` não.
+/// Em desenvolvimento, `COPILOT_UPDATE_URL` aponta para um manifesto de teste e libera a atualização.
+fn updater(app: &AppHandle) -> Option<tauri_plugin_updater::Updater> {
+    let builder = app.updater_builder();
+    #[cfg(debug_assertions)]
+    if let Ok(url) = std::env::var("COPILOT_UPDATE_URL") {
+        return builder.endpoints(vec![url.parse().ok()?]).ok()?.build().ok();
+    }
+    tauri::utils::platform::bundle_type()?;
+    builder.build().ok()
+}
+
+/// Versão mais nova publicada, se for maior que a deste app. Sem rede ou sem manifesto, fica quieto.
+/// O manifesto (`latest.json`) só entra na release depois de todos os instaladores: até lá não há aviso.
+#[tauri::command]
+async fn update_check(app: AppHandle) -> Option<String> {
+    Some(updater(&app)?.check().await.ok()??.version)
+}
+
+/// Baixa a versão nova, confere a assinatura, instala e reabre o app.
+/// No `.deb` o sistema pede a senha de administrador; no Windows quem reabre é o instalador.
+// ponytail: sem barra de progresso; o download (dezenas de MB) cabe num "Baixando…".
+#[tauri::command]
+async fn update_install(app: AppHandle) -> Cmd<()> {
+    {
+        let st = app.state::<State>();
+        if st.session.lock().unwrap().is_some() || st.busy.load(Relaxed) {
+            return Err("Há uma gravação ou nota em andamento. Termine antes de atualizar.".into());
+        }
+    }
+    let manual = "Baixe o instalador em github.com/AdanEinstein/copilot/releases/latest.";
+    let Some(updater) = updater(&app) else { return Err(format!("Este app não se atualiza sozinho. {manual}")) };
+    let update = updater.check().await.map_err(|e| format!("Não consegui consultar a versão nova: {e}. {manual}"))?;
+    let Some(update) = update else { return Err("Você já está na versão mais recente.".into()) };
+    update.download_and_install(|_, _| {}, || {}).await.map_err(|e| format!("Não consegui instalar a versão {}: {e}. {manual}", update.version))?;
+    app.restart()
+}
+
 /// A nota está dentro de um vault do Obsidian? A marca é a pasta `.obsidian` na raiz do vault.
 // ponytail: vault copiado de outra máquina tem a pasta sem estar registrado no Obsidian; aí o erro ainda é o dele.
 fn in_obsidian_vault(note: &Path) -> bool {
@@ -1659,6 +1699,7 @@ pub fn run() {
         // Primeiro plugin: abrir o app de novo mostra o que já está na bandeja e encerra este.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_window(app)))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         // Só o seletor de arquivo, chamado daqui: a interface não recebe permissão de `dialog:*`.
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -1675,6 +1716,8 @@ pub fn run() {
             note_get,
             note_reextract,
             note_open,
+            update_check,
+            update_install,
             block_read,
             chat_send,
             chat_interrupt,

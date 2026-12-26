@@ -80,7 +80,9 @@ Instale o Copilot de reuniões (https://github.com/AdanEinstein/copilot) nesta m
 
 ### Atualizações
 
-A partir da 0.2.0, o app avisa ao abrir a janela quando há versão nova no GitHub. O botão **Baixar atualização** baixa o instalador no Windows e no macOS e abre a página da versão no Linux, onde há `.deb` e AppImage. Nada é instalado sozinho. Quem está na 0.1.0 instala a 0.2.0 à mão uma vez: a checagem entrou nela.
+A partir da 0.3.0, o app se atualiza sozinho: ao abrir a janela ele avisa quando há versão nova, e o botão **Atualizar agora** baixa, confere a assinatura, instala e reabre o app. No pacote `.deb` o sistema pede a senha de administrador. Nada é instalado sem você pedir.
+
+Quem está numa versão anterior instala a 0.3.0 à mão uma vez. Da 0.2.0 à 0.2.2 o aviso existe, mas só baixa o instalador; a 0.1.0 não avisa.
 
 ## Desenvolvimento
 
@@ -200,3 +202,5 @@ scripts/release.sh
 ```
 
 Roda `scripts/check.sh`, empacota o Linux nesta máquina, cria a release `v<versão>` (a de `src-tauri/tauri.conf.json`) e dispara o workflow `release`, que gera só o que esta máquina não consegue: o `.exe` do Windows e o `.dmg` do macOS. O workflow não roda em push nem em pull request.
+
+Os pacotes saem assinados, para o app aceitar a atualização: a chave privada fica fora do repositório, em `~/.tauri/copilot.key` (ou no caminho de `COPILOT_SIGNING_KEY`) e no segredo `TAURI_SIGNING_PRIVATE_KEY` do GitHub. A release nasce fora do "latest"; o workflow anexa Windows e macOS, monta o `latest.json` que o app consulta (`scripts/manifest.sh`) e só então a marca como a mais recente.

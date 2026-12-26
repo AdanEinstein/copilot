@@ -11,6 +11,11 @@ grep -q "\"softwareVersion\": \"$version\"" docs/index.html || { echo "docs/inde
 [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "há mudanças sem commit" >&2; exit 1; }
 git fetch --quiet origin main
 [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || { echo "HEAD não é o origin/main: faça push antes" >&2; exit 1; }
+# O app só instala atualização assinada pela chave cuja metade pública está em tauri.conf.json.
+# A privada fica fora do repositório, sem senha; o workflow usa a mesma, no segredo TAURI_SIGNING_PRIVATE_KEY.
+key="${COPILOT_SIGNING_KEY:-$HOME/.tauri/copilot.key}"
+[ -f "$key" ] || { echo "chave de assinatura não encontrada em $key" >&2; exit 1; }
+export TAURI_SIGNING_PRIVATE_KEY="$key" TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""
 
 scripts/check.sh
 
@@ -22,9 +27,15 @@ ui/node_modules/.bin/tauri bundle --config src-tauri/tauri.bundle.conf.json --co
 
 # Nomes sem a versão: a página e o README apontam para releases/latest/download/<nome>.
 out=target/release/bundle
-cp "$out"/deb/Copilot_"$version"_*.deb "$out"/Copilot-linux-amd64.deb
-cp "$out"/appimage/Copilot_"$version"_*.AppImage "$out"/Copilot-linux-amd64.AppImage
-gh release create "v$version" --target "$(git rev-parse HEAD)" --title "Copilot $version" --generate-notes \
-  "$out"/Copilot-linux-amd64.deb "$out"/Copilot-linux-amd64.AppImage
+# Os .sig são as assinaturas que o atualizador confere; o workflow junta todas no latest.json.
+for kind in deb AppImage; do
+  dir=$(echo "$kind" | tr '[:upper:]' '[:lower:]')
+  cp "$out/$dir"/Copilot_"$version"_*."$kind" "$out/Copilot-linux-amd64.$kind"
+  cp "$out/$dir"/Copilot_"$version"_*."$kind".sig "$out/Copilot-linux-amd64.$kind.sig"
+done
+# Fora do "latest" por enquanto: quem marca é o workflow, depois de anexar Windows, macOS e o latest.json.
+# Assim os links da página e o aviso do app nunca apontam para uma release pela metade.
+gh release create "v$version" --target "$(git rev-parse HEAD)" --title "Copilot $version" --generate-notes --latest=false \
+  "$out"/Copilot-linux-amd64.deb "$out"/Copilot-linux-amd64.deb.sig "$out"/Copilot-linux-amd64.AppImage "$out"/Copilot-linux-amd64.AppImage.sig
 gh workflow run release.yml -f tag="v$version"
-echo "Release v$version criada com o Linux. Windows e macOS estão sendo gerados: gh run watch"
+echo "Release v$version criada com o Linux. Windows, macOS e o latest.json estão sendo gerados: gh run watch"
