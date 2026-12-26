@@ -15,7 +15,10 @@ git fetch --quiet origin main
 scripts/check.sh
 
 (cd sidecar && bun build --compile --minify src/main.ts --outfile "../src-tauri/binaries/copilot-agent-$(rustc --print host-tuple)")
-ui/node_modules/.bin/tauri build --config src-tauri/tauri.bundle.conf.json --bundles deb,appimage
+ui/node_modules/.bin/tauri build --config src-tauri/tauri.bundle.conf.json --bundles appimage
+# O atalho com o caminho inteiro (src-tauri/copilot.desktop) entra só no .deb: o AppImage reaproveita o modelo do .deb
+# e o lançador dele executa o Exec ao pé da letra, onde /usr/bin/copilot não existe. `tauri bundle` não recompila.
+ui/node_modules/.bin/tauri bundle --config src-tauri/tauri.bundle.conf.json --config '{"bundle":{"linux":{"deb":{"desktopTemplate":"copilot.desktop"}}}}' --bundles deb
 
 # Nomes sem a versão: a página e o README apontam para releases/latest/download/<nome>.
 out=target/release/bundle

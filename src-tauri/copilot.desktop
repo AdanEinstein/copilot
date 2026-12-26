@@ -1,0 +1,14 @@
+# Modelo do atalho do pacote .deb: o do Tauri, com o caminho inteiro no Exec.
+# O GitHub Copilot CLI instala outro `copilot`, que pode vir antes no PATH.
+# Só o .deb usa (scripts/release.sh): no AppImage o lançador executa o Exec ao pé da letra.
+[Desktop Entry]
+Categories={{categories}}
+{{#if comment}}
+Comment={{comment}}
+{{/if}}
+Exec=/usr/bin/{{exec}}{{exec_arg}}
+StartupWMClass={{exec}}
+Icon={{icon}}
+Name={{name}}
+Terminal=false
+Type=Application

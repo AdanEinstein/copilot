@@ -39,7 +39,7 @@
   "applicationCategory": "BusinessApplication",
   "applicationSubCategory": "Gravação e transcrição de reuniões",
   "operatingSystem": "Windows, macOS 14.6 ou mais novo, Linux",
-  "softwareVersion": "0.2.0",
+  "softwareVersion": "0.2.1",
   "softwareRequirements": "Claude Code instalado e logado",
   "description": "App de desktop que grava a reunião (microfone e áudio do sistema), transcreve no próprio computador e extrai resumo, decisões, tarefas e prazos com o Claude. Salva tudo em Markdown compatível com Obsidian e responde perguntas citando a origem.",
   "inLanguage": "pt-BR",
@@ -308,7 +308,7 @@ h3 { font-size: 1.25rem; font-weight: 650; line-height: 1.3; text-wrap: balance;
             <a class="btn btn-principal" href="https://github.com/AdanEinstein/copilot/releases/latest">Baixar</a>
             <a class="btn btn-linha" href="https://github.com/AdanEinstein/copilot">Ver o código no GitHub</a>
           </div>
-          <p class="meta">Gratuito e de código aberto. Windows, macOS e Linux. Versão 0.2.0.</p>
+          <p class="meta">Gratuito e de código aberto. Windows, macOS e Linux. Versão 0.2.1.</p>
         </div>
       </div>
     </div>
@@ -452,7 +452,7 @@ O deploy da API de pagamentos foi adiado de quarta para quinta, 24/12, porque o 
     <div class="wrap duas">
       <div>
         <h2 id="t-req">Antes de instalar</h2>
-        <p class="intro">O Copilot está na versão 0.2.0 e é projeto de uma pessoa. Melhor saber agora o que já foi validado e o que ainda não foi.</p>
+        <p class="intro">O Copilot está na versão 0.2.1 e é projeto de uma pessoa. Melhor saber agora o que já foi validado e o que ainda não foi.</p>
       </div>
       <div>
         <h3 class="sub">Você precisa de</h3>
@@ -528,15 +528,15 @@ O deploy da API de pagamentos foi adiado de quarta para quinta, 24/12, porque o 
 <pre><code>Instale o Copilot de reuniões (https://github.com/AdanEinstein/copilot) nesta máquina.
 
 1. Descubra o sistema operacional e a arquitetura.
-2. Baixe o instalador da versão mais recente. O endereço é https://github.com/AdanEinstein/copilot/releases/latest/download/ seguido do nome do arquivo:
+2. Baixe para a pasta de downloads o instalador da versão mais recente. O endereço é https://github.com/AdanEinstein/copilot/releases/latest/download/ seguido do nome do arquivo:
    - Windows x64: Copilot-windows-x64-setup.exe. Execute o instalador.
    - macOS em Apple Silicon: Copilot-macos-arm64.dmg. Monte a imagem, copie Copilot.app para /Applications e desmonte.
    - Ubuntu ou Debian amd64: Copilot-linux-amd64.deb. Instale com "sudo apt install ./Copilot-linux-amd64.deb".
    - Outro Linux amd64: Copilot-linux-amd64.AppImage. Salve em ~/Copilot.AppImage e dê permissão de execução.
    Se o sistema ou a arquitetura não estiver na lista, pare e me avise: não há instalador.
-3. Mostre cada comando que pede senha ou privilégio de administrador antes de rodar.
-4. Confira com "claude --version" se o Claude Code está instalado. O Copilot depende dele, instalado e logado, e o instalador não o embute. Se faltar, só me avise.
-5. No fim, diga o que foi instalado, onde ficou e como abrir. No macOS, lembre que o app não é assinado pela Apple: na primeira vez, é botão direito no app e Abrir.</code></pre>
+3. Mostre cada comando que pede senha ou privilégio de administrador antes de rodar. Se você não puder digitar a senha, pare e me passe o comando pronto e o caminho do arquivo baixado.
+4. Confira com "claude --version" se o Claude Code está instalado e com "claude auth status" se está logado. O Copilot depende dele, instalado e logado, e o instalador não o embute. Se faltar, só me avise.
+5. No fim, diga o que foi instalado, onde ficou e como abrir. No Linux com o .deb, abra pelo menu de aplicativos ou por /usr/bin/copilot: o comando "copilot" sozinho pode cair no GitHub Copilot CLI. No macOS, lembre que o app não é assinado pela Apple: na primeira vez, é botão direito no app e Abrir.</code></pre>
         </div>
         <p class="apos">Cole no Claude Code, no Codex, no Cursor ou em qualquer agente com acesso ao terminal. Ele descobre o sistema, baixa o instalador certo e confere o Claude Code.</p>
 
@@ -576,7 +576,7 @@ O deploy da API de pagamentos foi adiado de quarta para quinta, 24/12, porque o 
 
 <footer class="placa rodape">
   <div class="wrap">
-    <p>Copilot de reuniões, versão 0.2.0. Gratuito e de código aberto.</p>
+    <p>Copilot de reuniões, versão 0.2.1. Gratuito e de código aberto.</p>
     <ul>
       <li><a href="https://github.com/AdanEinstein/copilot">Código</a></li>
       <li><a href="https://github.com/AdanEinstein/copilot/releases">Versões</a></li>

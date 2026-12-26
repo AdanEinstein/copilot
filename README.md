@@ -67,15 +67,15 @@ Cole este prompt no Claude Code, no Codex, no Cursor ou em qualquer agente com a
 Instale o Copilot de reuniões (https://github.com/AdanEinstein/copilot) nesta máquina.
 
 1. Descubra o sistema operacional e a arquitetura.
-2. Baixe o instalador da versão mais recente. O endereço é https://github.com/AdanEinstein/copilot/releases/latest/download/ seguido do nome do arquivo:
+2. Baixe para a pasta de downloads o instalador da versão mais recente. O endereço é https://github.com/AdanEinstein/copilot/releases/latest/download/ seguido do nome do arquivo:
    - Windows x64: Copilot-windows-x64-setup.exe. Execute o instalador.
    - macOS em Apple Silicon: Copilot-macos-arm64.dmg. Monte a imagem, copie Copilot.app para /Applications e desmonte.
    - Ubuntu ou Debian amd64: Copilot-linux-amd64.deb. Instale com "sudo apt install ./Copilot-linux-amd64.deb".
    - Outro Linux amd64: Copilot-linux-amd64.AppImage. Salve em ~/Copilot.AppImage e dê permissão de execução.
    Se o sistema ou a arquitetura não estiver na lista, pare e me avise: não há instalador.
-3. Mostre cada comando que pede senha ou privilégio de administrador antes de rodar.
-4. Confira com "claude --version" se o Claude Code está instalado. O Copilot depende dele, instalado e logado, e o instalador não o embute. Se faltar, só me avise.
-5. No fim, diga o que foi instalado, onde ficou e como abrir. No macOS, lembre que o app não é assinado pela Apple: na primeira vez, é botão direito no app e Abrir.
+3. Mostre cada comando que pede senha ou privilégio de administrador antes de rodar. Se você não puder digitar a senha, pare e me passe o comando pronto e o caminho do arquivo baixado.
+4. Confira com "claude --version" se o Claude Code está instalado e com "claude auth status" se está logado. O Copilot depende dele, instalado e logado, e o instalador não o embute. Se faltar, só me avise.
+5. No fim, diga o que foi instalado, onde ficou e como abrir. No Linux com o .deb, abra pelo menu de aplicativos ou por /usr/bin/copilot: o comando "copilot" sozinho pode cair no GitHub Copilot CLI. No macOS, lembre que o app não é assinado pela Apple: na primeira vez, é botão direito no app e Abrir.
 ```
 
 ### Atualizações
