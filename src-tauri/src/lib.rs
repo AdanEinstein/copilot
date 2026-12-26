@@ -568,7 +568,7 @@ fn process(app: &AppHandle, rec: Recording) -> Result<(String, Option<String>)> 
     for (n, action) in actions.iter_mut().enumerate() {
         if let Some(shot) = action.image.take() {
             let rel = format!("Reuniões/anexos/{}-{}.png", started.format("%Y%m%d-%H%M%S"), n + 1);
-            let dest = Path::new(&cfg.notes_dir).join(&rel);
+            let dest = st.store.lock().unwrap().dir().join(&rel);
             std::fs::create_dir_all(dest.parent().unwrap())?;
             std::fs::copy(&shot, &dest).with_context(|| format!("copiando o recorte {shot}"))?;
             action.image = Some(rel);
@@ -1096,7 +1096,16 @@ fn setup(app: &AppHandle) -> Result<()> {
         cfg.notes_dir = app.path().document_dir()?.join("Copilot").to_string_lossy().into_owned();
     }
     let models = std::env::var("COPILOT_MODELS_DIR").map(PathBuf::from).unwrap_or_else(|_| data.join("models"));
-    let store = Store::open(Path::new(&cfg.notes_dir), &data.join("index.sqlite"))?;
+    let store = match Store::open(Path::new(&cfg.notes_dir), &data.join("index.sqlite")) {
+        Ok(store) => store,
+        // Disco externo desligado, pasta sem permissão: o app abre mesmo assim. Índice à
+        // parte, para não esvaziar o da pasta de verdade.
+        Err(e) => {
+            let reserve = data.join("notas");
+            opening.push(format!("Não consegui abrir a pasta de notas {}: {e:#}. Usando {} até você corrigir em Ajustes.", cfg.notes_dir, reserve.display()));
+            Store::open(&reserve, &data.join("index-reserva.sqlite"))?
+        }
+    };
     if may_purge {
         purge_old_audio(&data.join("sessions"), cfg.audio_retention_days);
     }
