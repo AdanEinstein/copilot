@@ -193,11 +193,24 @@ fn fetch(models: &Path, file: &str) -> Result<()> {
     }
 
     if file.ends_with(".tar.bz2") {
-        sh(Command::new("tar").arg("-xjf").arg(&tmp).arg("-C").arg(models))?;
+        unpack(models, &tmp, file.trim_end_matches(".tar.bz2"))?;
         std::fs::remove_file(&tmp)?;
     } else {
         std::fs::rename(&tmp, models.join(file))?;
     }
+    Ok(())
+}
+
+/// Extrai numa pasta temporária e só então renomeia: `models/<dir_name>` só existe completo.
+fn unpack(models: &Path, archive: &Path, dir_name: &str) -> Result<()> {
+    let tmp = models.join(".extraindo");
+    if tmp.exists() {
+        std::fs::remove_dir_all(&tmp)?;
+    }
+    std::fs::create_dir_all(&tmp)?;
+    sh(Command::new("tar").arg("-xjf").arg(archive).arg("-C").arg(&tmp))?;
+    std::fs::rename(tmp.join(dir_name), models.join(dir_name))?;
+    std::fs::remove_dir_all(&tmp)?;
     Ok(())
 }
 
@@ -256,6 +269,27 @@ mod tests {
         for model in ["whisper-large", "whisper-x/../y", "", "outro"] {
             assert!(check_model(model).is_err(), "{model}");
         }
+    }
+
+    #[test]
+    fn unpack_is_atomic() {
+        let dir = std::env::temp_dir().join(format!("copilot-stt-unpack-{}", std::process::id()));
+        let (source, models) = (dir.join("fonte"), dir.join("models"));
+        std::fs::create_dir_all(source.join("modelo-x")).unwrap();
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::write(source.join("modelo-x/a.txt"), "a").unwrap();
+        let archive = dir.join("modelo-x.tar.bz2");
+        sh(Command::new("tar").arg("-cjf").arg(&archive).arg("-C").arg(&source).arg("modelo-x")).unwrap();
+
+        unpack(&models, &archive, "modelo-x").unwrap();
+        assert!(models.join("modelo-x/a.txt").exists());
+        assert!(!models.join(".extraindo").exists());
+
+        let broken = dir.join("outro.tar.bz2");
+        std::fs::write(&broken, "isto não é um tar").unwrap();
+        assert!(unpack(&models, &broken, "outro").is_err());
+        assert!(!models.join("outro").exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
