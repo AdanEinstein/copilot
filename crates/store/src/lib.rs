@@ -4,7 +4,7 @@
 //! dos arquivos. Edições feitas fora do app (Obsidian) entram no próximo `sync`.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result, bail};
@@ -125,7 +125,7 @@ impl Note {
             self.start,
             self.duration_min,
             self.title,
-            self.summary.trim()
+            escape_headings(self.summary.trim())
         );
         for kind in Kind::ALL {
             md += &format!("\n## {}\n", kind.heading());
@@ -152,8 +152,7 @@ impl Note {
         if !self.actions.is_empty() {
             md += "\n## Ações do copiloto\n";
             for a in &self.actions {
-                // `\#` no começo da linha: texto do modelo não pode abrir uma seção da nota.
-                md += &format!("\n### [{}] {}\n{}\n", clock(a.secs), a.kind, a.text.trim().replace("\n#", "\n\\#"));
+                md += &format!("\n### [{}] {}\n{}\n", clock(a.secs), a.kind, escape_headings(a.text.trim()));
                 if let Some(image) = &a.image {
                     md += &format!("![[{image}]]\n");
                 }
@@ -176,6 +175,8 @@ impl Note {
     /// Lê uma nota escrita por `to_markdown`, tolerando edição manual.
     /// Devolve `None` se o arquivo não for uma nota de reunião.
     pub fn parse(md: &str) -> Option<Note> {
+        // Editores no Windows regravam com BOM e CRLF.
+        let md = md.strip_prefix('\u{feff}').unwrap_or(md).replace("\r\n", "\n");
         let body = md.strip_prefix("---\n")?;
         let (front, body) = body.split_once("\n---\n")?;
         let meta: HashMap<&str, &str> = front.lines().filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim(), v.trim().trim_matches('"'))).collect();
@@ -195,7 +196,7 @@ impl Note {
             } else if let Some(h) = line.strip_prefix("## ") {
                 section = h.trim();
             } else if section == "Resumo" {
-                note.summary += line;
+                note.summary += unescape_heading(line);
                 note.summary += "\n";
             } else if section == "Ações do copiloto" {
                 if let Some((time, kind)) = line.strip_prefix("### [").and_then(|h| h.split_once("] ")) {
@@ -203,7 +204,7 @@ impl Note {
                 } else if let Some(action) = note.actions.last_mut() {
                     match line.strip_prefix("![[").and_then(|l| l.strip_suffix("]]")) {
                         Some(image) => action.image = Some(image.into()),
-                        None => action.text += &format!("{}\n", line.strip_prefix('\\').filter(|l| l.starts_with('#')).unwrap_or(line)),
+                        None => action.text += &format!("{}\n", unescape_heading(line)),
                     }
                 }
             } else if section == "Tela" {
@@ -220,6 +221,15 @@ impl Note {
         note.actions.iter_mut().for_each(|a| a.text = a.text.trim().into());
         Some(note)
     }
+}
+
+/// `\#` no começo da linha: texto do modelo não pode abrir título nem seção da nota.
+fn escape_headings(text: &str) -> String {
+    text.split('\n').map(|l| if l.starts_with('#') { format!("\\{l}") } else { l.into() }).collect::<Vec<_>>().join("\n")
+}
+
+fn unescape_heading(line: &str) -> &str {
+    line.strip_prefix('\\').filter(|l| l.starts_with('#')).unwrap_or(line)
 }
 
 fn parse_clock(time: &str) -> Option<u64> {
@@ -290,6 +300,8 @@ pub struct ItemFilter {
     /// Prazo ≤ AAAA-MM-DD
     pub due_to: Option<String>,
     pub include_done: bool,
+    /// Máximo de linhas (padrão: 200).
+    pub limit: Option<usize>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -316,7 +328,8 @@ impl Store {
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS notes(path TEXT PRIMARY KEY, mtime INTEGER, title TEXT, date TEXT, start TEXT);
              CREATE VIRTUAL TABLE IF NOT EXISTS blocks USING fts5(path UNINDEXED, block UNINDEXED, kind UNINDEXED, text, tokenize='unicode61 remove_diacritics 2');
-             CREATE TABLE IF NOT EXISTS items(path TEXT, kind TEXT, text TEXT, owner TEXT, due TEXT, done INTEGER, sources TEXT);",
+             CREATE TABLE IF NOT EXISTS items(path TEXT, kind TEXT, text TEXT, owner TEXT, due TEXT, done INTEGER, sources TEXT);
+             CREATE TABLE IF NOT EXISTS skipped(path TEXT PRIMARY KEY, mtime INTEGER);",
         )?;
         let store = Store { dir: dir.to_owned(), db };
         store.sync()?;
@@ -327,15 +340,27 @@ impl Store {
     pub fn sync(&self) -> Result<usize> {
         let mut on_disk = HashMap::new();
         walk(&self.dir, &self.dir, &mut on_disk)?;
-        let indexed: HashMap<String, i64> =
-            self.db.prepare("SELECT path, mtime FROM notes")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        // Uma transação só: um commit por linha deixava nota longa lenta.
+        let tx = self.db.unchecked_transaction()?;
+        let indexed: HashMap<String, i64> = self
+            .db
+            .prepare("SELECT path, mtime FROM notes UNION ALL SELECT path, mtime FROM skipped")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
         for path in indexed.keys().filter(|p| !on_disk.contains_key(*p)) {
             self.forget(path)?;
         }
         let mut changed = 0;
         for (path, mtime) in on_disk.iter().filter(|(p, m)| indexed.get(*p) != Some(m)) {
-            self.forget(path)?;
-            let Some(note) = Note::parse(&std::fs::read_to_string(self.dir.join(path))?) else { continue };
+            if indexed.contains_key(path) {
+                self.forget(path)?;
+            }
+            let md = std::fs::read_to_string(self.dir.join(path)).map_err(|e| eprintln!("notas: pulando {path}: {e}")).ok();
+            let Some(note) = md.and_then(|md| Note::parse(&md)) else {
+                // Lembra o mtime para não reler o arquivo a cada sincronização.
+                self.db.execute("INSERT OR REPLACE INTO skipped VALUES (?1, ?2)", params![path, mtime])?;
+                continue;
+            };
             self.db.execute("INSERT INTO notes VALUES (?1, ?2, ?3, ?4, ?5)", params![path, mtime, note.title, note.date, note.start])?;
             let mut block = self.db.prepare("INSERT INTO blocks VALUES (?1, ?2, ?3, ?4)")?;
             block.execute(params![path, "", "summary", note.summary])?;
@@ -356,25 +381,64 @@ impl Store {
             }
             changed += 1;
         }
+        tx.commit()?;
         Ok(changed)
     }
 
     fn forget(&self, path: &str) -> Result<()> {
-        for table in ["notes", "blocks", "items"] {
+        for table in ["notes", "blocks", "items", "skipped"] {
             self.db.execute(&format!("DELETE FROM {table} WHERE path = ?1"), [path])?;
         }
         Ok(())
     }
 
-    /// Grava a nota em `Reuniões/` e indexa. Devolve o caminho relativo.
+    /// Grava a nota em `Reuniões/` e indexa, sem nunca sobrescrever outra. Devolve o caminho relativo.
     pub fn save(&self, note: &Note) -> Result<String> {
-        let title: String = note.title.chars().filter(|c| !r#"/\:*?"<>|#^[]"#.contains(*c)).collect();
-        let rel = format!("Reuniões/{} {} {}.md", note.date, note.start.replace(':', ""), title.trim());
-        let path = self.dir.join(&rel);
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        std::fs::write(&path, note.to_markdown())?;
+        let rel = self.free_name(&file_base(note));
+        self.write(&rel, note)?;
         self.sync()?;
         Ok(rel)
+    }
+
+    /// Regrava a nota `old`. Se o título mudou, o arquivo muda de nome; a antiga só é
+    /// removida depois de a nova estar gravada.
+    pub fn replace(&self, old: &str, note: &Note) -> Result<String> {
+        check_path(old)?;
+        let base = file_base(note);
+        // `old` com sufixo ` (N)` já é um nome desta nota: não muda de lugar.
+        let keep = old.strip_prefix(&base).is_some_and(|rest| {
+            rest == ".md" || rest.strip_prefix(" (").and_then(|r| r.strip_suffix(").md")).is_some_and(|n| n.parse::<u32>().is_ok())
+        });
+        let rel = if keep { old.to_string() } else { self.free_name(&base) };
+        self.write(&rel, note)?;
+        if !keep
+            && let Err(e) = std::fs::remove_file(self.dir.join(old))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e).with_context(|| format!("removendo {old}"));
+        }
+        self.sync()?;
+        Ok(rel)
+    }
+
+    /// Primeiro nome livre: `base.md`, `base (2).md`, `base (3).md`…
+    fn free_name(&self, base: &str) -> String {
+        let mut rel = format!("{base}.md");
+        let mut n = 2;
+        while self.dir.join(&rel).exists() {
+            rel = format!("{base} ({n}).md");
+            n += 1;
+        }
+        rel
+    }
+
+    /// Temporário + rename: a nota nunca fica pela metade.
+    fn write(&self, rel: &str, note: &Note) -> Result<()> {
+        let path = self.dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        let tmp = path.with_extension("md.tmp");
+        std::fs::write(&tmp, note.to_markdown())?;
+        std::fs::rename(&tmp, &path).with_context(|| format!("gravando {rel}"))
     }
 
     /// Busca textual (BM25, sem diferenciar acentos) em falas, resumos e itens.
@@ -417,7 +481,7 @@ impl Store {
         if !f.include_done {
             sql += " AND done = 0";
         }
-        sql += " ORDER BY due IS NULL, due, date";
+        sql += &format!(" ORDER BY due IS NULL, due, date LIMIT {}", f.limit.unwrap_or(200));
         let rows = self
             .db
             .prepare(&sql)?
@@ -454,10 +518,7 @@ impl Store {
     /// Texto da nota. Sem `block`: tudo antes da transcrição. Com `block` (`s31`):
     /// a fala e `context` falas antes e depois.
     pub fn read(&self, path: &str, block: Option<&str>, context: usize) -> Result<String> {
-        // `path` vem do modelo: só caminhos relativos, dentro da pasta de notas.
-        if Path::new(path).is_absolute() || path.split(['/', '\\']).any(|p| p == "..") {
-            bail!("caminho fora da pasta de notas: {path}");
-        }
+        check_path(path)?;
         let md = std::fs::read_to_string(self.dir.join(path)).with_context(|| format!("lendo {path}"))?;
         let Some(block) = block.filter(|b| !b.is_empty()) else {
             return Ok(md.split("\n## Transcrição").next().unwrap_or(&md).to_string());
@@ -473,15 +534,54 @@ impl Store {
     }
 }
 
+/// Caminho relativo da nota, sem a extensão.
+fn file_base(note: &Note) -> String {
+    let mut title: String = note.title.chars().filter(|c| !c.is_control() && !r#"/\:*?"<>|#^[]"#.contains(*c)).take(120).collect();
+    // O sistema limita o nome a 255 bytes; sobra espaço para data, ` (N)` e `.md.tmp`.
+    title.truncate(title.floor_char_boundary(180));
+    format!("Reuniões/{} {} {}", note.date, note.start.replace(':', ""), title.trim())
+}
+
+/// `path` vem de fora (modelo, interface): só nota `.md` relativa, dentro da pasta de notas.
+fn check_path(path: &str) -> Result<()> {
+    let p = Path::new(path);
+    // `components` pega raiz e prefixo do Windows; o `split` pega `..` com barra invertida no Linux.
+    if !p.components().all(|c| matches!(c, Component::Normal(_)))
+        || path.split(['/', '\\']).any(|part| part == "..")
+        || !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"))
+    {
+        bail!("caminho fora da pasta de notas: {path}");
+    }
+    Ok(())
+}
+
 fn walk(root: &Path, dir: &Path, out: &mut HashMap<String, i64>) -> Result<()> {
+    // Só o `read_dir` propaga: na raiz vira erro, numa subpasta quem chamou registra e segue.
     for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                eprintln!("notas: pulando entrada de {}: {e}", dir.display());
+                continue;
+            }
+        };
         let path = entry.path();
         if path.is_dir() {
-            walk(root, &path, out)?;
+            // Pastas ocultas (.obsidian, .trash, .git) não têm notas.
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if let Err(e) = walk(root, &path, out) {
+                eprintln!("notas: pulando pasta {}: {e}", path.display());
+            }
         } else if path.extension().is_some_and(|e| e == "md") {
-            let mtime = entry.metadata()?.modified()?.duration_since(UNIX_EPOCH)?.as_millis() as i64;
-            out.insert(path.strip_prefix(root)?.to_string_lossy().replace('\\', "/"), mtime);
+            let modified = entry.metadata().and_then(|m| m.modified()).map_err(anyhow::Error::from);
+            match modified.and_then(|t| Ok(t.duration_since(UNIX_EPOCH)?)) {
+                Ok(t) => {
+                    out.insert(path.strip_prefix(root)?.to_string_lossy().replace('\\', "/"), t.as_millis() as i64);
+                }
+                Err(e) => eprintln!("notas: pulando {}: {e}", path.display()),
+            }
         }
     }
     Ok(())
@@ -546,12 +646,55 @@ mod tests {
     }
 
     #[test]
+    fn parse_accepts_crlf_and_bom() {
+        let note = sample();
+        let md = format!("\u{feff}{}", note.to_markdown().replace('\n', "\r\n"));
+        assert_eq!(Note::parse(&md), Some(note));
+    }
+
+    #[test]
+    fn headings_in_model_text_roundtrip() {
+        let mut note = sample();
+        note.summary = "linha\n# Não é título".into();
+        note.actions[0].text = "## Sugestão\ncorpo".into();
+        let parsed = Note::parse(&note.to_markdown()).unwrap();
+        assert_eq!(parsed.title, "Alinhamento do deploy");
+        assert_eq!(parsed, note);
+    }
+
+    #[test]
     fn rejects_items_without_real_source() {
         let mut note = sample();
         note.items[0].sources = vec![999]; // bloco inventado
         note.items[3].sources = vec![]; // sem origem
         let bad = note.reject_unsourced();
         assert_eq!((bad.len(), note.items.len()), (2, 2));
+    }
+
+    #[test]
+    fn save_never_overwrites_and_replace_renames() {
+        let dir = temp();
+        let vault = dir.join("vault");
+        let store = Store::open(&vault, &dir.join("data/index.sqlite")).unwrap();
+        let a = store.save(&sample()).unwrap();
+        let b = store.save(&sample()).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(store.list().unwrap().len(), 2);
+
+        let renamed = Note { title: "Outro título".into(), ..sample() };
+        let c = store.replace(&a, &renamed).unwrap();
+        assert!(!vault.join(&a).exists() && vault.join(&c).exists());
+
+        // `a` ficou livre, mas `b` continua onde está.
+        assert_eq!(store.replace(&b, &sample()).unwrap(), b);
+        assert!(!vault.join(&a).exists());
+        assert_eq!(store.list().unwrap().len(), 2);
+        // Título longo de caracteres de 2 bytes: o nome ainda cabe nos 255 bytes do sistema.
+        let long = store.save(&Note { title: "é".repeat(150), ..sample() }).unwrap();
+        assert!(vault.join(&long).exists() && long.rsplit('/').next().unwrap().len() <= 255, "{} bytes", long.len());
+        // Nenhum temporário sobra.
+        assert!(std::fs::read_dir(vault.join("Reuniões")).unwrap().all(|e| e.unwrap().path().extension().is_some_and(|x| x == "md")));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -572,6 +715,7 @@ mod tests {
         let due: Vec<String> = store.items(&week).unwrap().into_iter().map(|r| r.item.text).collect();
         assert_eq!(due, ["Atualizar o runbook"]);
         assert_eq!(store.items(&ItemFilter { owner: Some("fulano".into()), ..Default::default() }).unwrap().len(), 1);
+        assert_eq!(store.items(&ItemFilter { limit: Some(1), ..Default::default() }).unwrap().len(), 1);
 
         // Leitura de bloco com contexto; caminho hostil é recusado.
         assert!(store.read(&path, Some("s35"), 1).unwrap().contains("move o deploy"));
@@ -597,6 +741,53 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         store.sync().unwrap();
         assert!(store.list().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sync_survives_bad_files_and_remembers_skipped() {
+        let dir = temp();
+        let (vault, index) = (dir.join("vault"), dir.join("data/index.sqlite"));
+        let store = Store::open(&vault, &index).unwrap();
+        store.save(&sample()).unwrap();
+        std::fs::write(vault.join("ruim.md"), [0xE7, 0xE3, 0x6F]).unwrap(); // não é UTF-8
+        std::fs::write(vault.join("pessoal.md"), "# nota qualquer do vault\n").unwrap();
+        std::fs::create_dir_all(vault.join(".obsidian")).unwrap();
+        std::fs::write(vault.join(".obsidian/x.md"), sample().to_markdown()).unwrap();
+        drop(store);
+
+        let store = Store::open(&vault, &index).unwrap();
+        assert_eq!(store.list().unwrap().len(), 1);
+        assert_eq!(store.sync().unwrap(), 0);
+        let skipped: Vec<String> = store
+            .db
+            .prepare("SELECT path FROM skipped ORDER BY path")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(skipped, ["pessoal.md", "ruim.md"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn read_rejects_paths_outside_notes() {
+        let dir = temp();
+        let store = Store::open(&dir.join("vault"), &dir.join("data/index.sqlite")).unwrap();
+        let path = store.save(&sample()).unwrap();
+        let rejected = |p: &str| {
+            let err = store.read(p, None, 0).unwrap_err().to_string();
+            assert!(err.contains("caminho fora da pasta de notas"), "{p}: {err}");
+        };
+        for p in ["/etc/passwd", "../x.md", "a/../b.md", "a\\..\\b.md", "Reuniões/x.txt"] {
+            rejected(p);
+        }
+        #[cfg(windows)]
+        for p in ["\\Windows\\x.md", "C:x.md"] {
+            rejected(p);
+        }
+        assert!(store.read(&path, None, 0).is_ok());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -136,10 +136,18 @@ check("F3 escrita externa pede confirmação", asked.includes("mcp__tickets__cre
 check("F3 recusa do usuário é respeitada", !r6.text.includes("CRIADO") && /não (autoriz|foi criad|criei|confirm)|recus|negad/i.test(r6.text));
 
 // A4.4 — fechar o stdin encerra o sidecar e o processo claude
-const descendants = execSync(`pgrep -P ${child.pid} || true`).toString().split("\n").filter(Boolean);
+const listChildren = process.platform === "win32" ? `powershell -NoProfile -Command "(Get-CimInstance Win32_Process -Filter 'ParentProcessId=${child.pid}').ProcessId"` : `pgrep -P ${child.pid}`;
+let descendants: string[] = [];
+try {
+  descendants = execSync(listChildren).toString().split(/\s+/).filter(Boolean);
+} catch {} // comando ausente ou nenhum filho: o check abaixo falha
 const closed = performance.now();
 child.stdin!.end();
 await new Promise((r) => child.on("exit", r));
 await new Promise((r) => setTimeout(r, 500));
 const alive = descendants.filter((pid) => { try { process.kill(Number(pid), 0); return true; } catch { return false; } });
-check("A4.4 sidecar e claude encerram ao fechar o stdin", alive.length === 0 && performance.now() - closed < 5000, `${descendants.length} filho(s), ${Math.round(performance.now() - closed)} ms`);
+check(
+  "A4.4 sidecar e claude encerram ao fechar o stdin",
+  descendants.length > 0 && alive.length === 0 && performance.now() - closed < 5000,
+  descendants.length ? `${descendants.length} filho(s), ${Math.round(performance.now() - closed)} ms` : "não observei o processo claude",
+);

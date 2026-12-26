@@ -15,7 +15,7 @@ use audio::{Bus, Capture, Track};
 use serde_json::{Map, Value, json};
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::{Config, State};
+use crate::{Config, Connector, State};
 
 const KEYRING_SERVICE: &str = "copilot-reunioes";
 const HISTORY_LIMIT: usize = 20;
@@ -52,19 +52,27 @@ fn ask(app: &AppHandle, mut payload: Value) -> Result<Value> {
     st.asks.lock().unwrap().insert(id, (payload.clone(), tx));
     crate::show_window(app);
     let _ = app.emit("ask", payload); // janela recém-criada busca as pendentes em `asks_pending`
-    let answer = rx.recv_timeout(ASK_TIMEOUT).unwrap_or(Value::Bool(false)); // sem resposta = não
+    if let Ok(answer) = rx.recv_timeout(ASK_TIMEOUT) {
+        return Ok(answer);
+    }
     st.asks.lock().unwrap().remove(&id);
-    Ok(answer)
+    // A resposta pode ter chegado entre o estouro e a remoção: `reply` já a deu como aceita.
+    Ok(rx.try_recv().unwrap_or_else(|_| {
+        let _ = app.emit("ask-expired", json!({ "id": id }));
+        Value::Bool(false) // sem resposta = não
+    }))
 }
 
 pub fn pending(app: &AppHandle) -> Vec<Value> {
     app.state::<State>().asks.lock().unwrap().values().map(|(payload, _)| payload.clone()).collect()
 }
 
-pub fn reply(app: &AppHandle, id: u64, value: Value) {
-    if let Some((_, tx)) = app.state::<State>().asks.lock().unwrap().get(&id) {
-        let _ = tx.send(value);
-    }
+/// Entrega a resposta do usuário. `false` se a pergunta já não existe (expirou ou foi respondida).
+pub fn reply(app: &AppHandle, id: u64, value: Value) -> bool {
+    // O envio acontece com a trava na mão: quem remove a pergunta depois encontra a resposta no canal.
+    let st = app.state::<State>();
+    let mut asks = st.asks.lock().unwrap();
+    asks.remove(&id).is_some_and(|(_, tx)| tx.send(value).is_ok())
 }
 
 // ---------- configuração com confirmação e desfazer ----------
@@ -76,11 +84,59 @@ fn show(value: &Value) -> String {
     }
 }
 
-/// Linhas "campo: antes → depois" dos campos que diferem.
+/// O que o usuário autoriza ao aceitar o conector: comando ou endereço inteiros, e só os
+/// nomes das variáveis que recebem segredo.
+fn describe(c: &Connector) -> String {
+    let command = || std::iter::once(&c.command).chain(&c.args).map(String::as_str).collect::<Vec<_>>().join(" ");
+    let target = match c.kind.as_str() {
+        "claude-code" => String::new(),
+        "stdio" => format!(": {}", command()),
+        "http" => format!(": {}", c.url),
+        _ => format!(": {} {}", command(), c.url), // tipo desconhecido: mostra tudo
+    };
+    let mut secrets: Vec<&str> = c.env.keys().chain(c.headers.keys()).map(String::as_str).collect();
+    secrets.sort_unstable();
+    let secrets = if secrets.is_empty() { String::new() } else { format!(" · segredos: {}", secrets.join(", ")) };
+    format!("\"{}\" ({}){target}{secrets}", c.name, c.kind)
+}
+
+fn diff_connectors(old: &[Connector], new: &[Connector]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for c in new.iter().filter(|c| !old.iter().any(|o| json!(o) == json!(c))) {
+        lines.push(if old.iter().any(|o| o.name == c.name) { format!("conector alterado \"{}\": {}", c.name, describe(c)) } else { format!("conector novo {}", describe(c)) });
+    }
+    lines.extend(old.iter().filter(|o| !new.iter().any(|c| c.name == o.name)).map(|o| format!("conector removido \"{}\"", o.name)));
+    lines
+}
+
+fn diff_list(old: &[String], new: &[String]) -> Vec<String> {
+    let added = new.iter().filter(|t| !old.contains(t)).map(|t| format!("+ {t}"));
+    added.chain(old.iter().filter(|t| !new.contains(t)).map(|t| format!("− {t}"))).collect()
+}
+
+/// Uma linha por mudança, para o usuário conferir antes de aceitar.
 fn diff(old: &Config, new: &Config) -> Vec<String> {
-    let (old, new) = (json!(old), json!(new));
-    let fields = old.as_object().into_iter().flatten();
-    fields.filter(|(k, v)| new[k.as_str()] != **v).map(|(k, v)| format!("{k}: {} → {}", show(v), show(&new[k.as_str()]))).collect()
+    let (before, after) = (json!(old), json!(new));
+    let mut lines = Vec::new();
+    for (k, v) in before.as_object().into_iter().flatten().filter(|(k, v)| after[k.as_str()] != **v) {
+        let changes = match k.as_str() {
+            "connectors" => diff_connectors(&old.connectors, &new.connectors),
+            "glossary" => diff_list(&old.glossary, &new.glossary),
+            "trusted_tools" => diff_list(&old.trusted_tools, &new.trusted_tools),
+            _ => {
+                lines.push(format!("{k}: {} → {}", show(v), show(&after[k.as_str()])));
+                continue;
+            }
+        };
+        if changes.is_empty() {
+            lines.push(format!("{k}: só a ordem ou repetições mudam"));
+        } else if k == "connectors" {
+            lines.extend(changes);
+        } else {
+            lines.push(format!("{k}: {}", changes.join(", ")));
+        }
+    }
+    lines
 }
 
 fn history(st: &State) -> Vec<Config> {
@@ -88,21 +144,26 @@ fn history(st: &State) -> Vec<Config> {
 }
 
 /// Confirma com o usuário, guarda o estado anterior e aplica.
-fn change(app: &AppHandle, title: &str, new: Config, undoing: bool) -> Result<Value> {
+/// `build` monta a configuração nova duas vezes: para o diálogo e, depois do "sim", sobre a
+/// configuração daquele momento, para não reverter o que o usuário mudou enquanto decidia.
+fn change(app: &AppHandle, title: &str, build: &dyn Fn(&Config) -> Result<Config>, undoing: bool) -> Result<Value> {
     let st = app.state::<State>();
     let old = st.cfg.lock().unwrap().clone();
-    let lines = diff(&old, &new);
+    let shown = build(&old)?;
+    let lines = diff(&old, &shown);
     if lines.is_empty() {
         return Ok(json!({ "applied": false, "message": "nada a mudar: a configuração já está assim" }));
     }
     if ask(app, json!({ "kind": "confirm", "title": title, "lines": lines }))? != true {
         return Ok(json!({ "applied": false, "message": "o usuário não confirmou" }));
     }
+    let current = st.cfg.lock().unwrap().clone();
+    let new = build(&current)?;
     let mut past = history(&st);
     if undoing {
         past.pop();
     } else {
-        past.push(old);
+        past.push(current);
         let excess = past.len().saturating_sub(HISTORY_LIMIT);
         past.drain(..excess);
     }
@@ -111,25 +172,54 @@ fn change(app: &AppHandle, title: &str, new: Config, undoing: bool) -> Result<Va
     Ok(json!({ "applied": true, "changed": lines, "problems": problems, "can_undo": !past.is_empty() }))
 }
 
-fn propose(app: &AppHandle, changes: &Map<String, Value>) -> Result<Value> {
-    let st = app.state::<State>();
-    let mut next = json!(*st.cfg.lock().unwrap());
-    for (key, value) in changes {
-        if next.get(key).is_none() {
-            bail!("campo de configuração desconhecido: {key}");
+/// Limites do que o agente pode propor, além da confirmação do usuário.
+fn guard(old: &Config, new: &mut Config) -> Result<()> {
+    for (i, Connector { name, .. }) in new.connectors.iter().enumerate() {
+        let valid = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') && !name.contains("__");
+        // `app` e `memoria` são os servidores internos do agente: um conector homônimo os substituiria.
+        if !valid || name == "app" || name == "memoria" {
+            bail!("nome de conector inválido: {name}");
         }
-        next[key] = value.clone();
+        if new.connectors[..i].iter().any(|c| c.name == *name) {
+            bail!("nome de conector repetido: {name}");
+        }
     }
-    // Desserializar valida os tipos: valor malformado não chega a virar configuração.
-    let next: Config = serde_json::from_value(next).context("valor inválido para a configuração")?;
-    change(app, "O copiloto quer alterar a configuração", next, false)
+    if new.trusted_tools.iter().any(|t| !old.trusted_tools.contains(t)) {
+        bail!("ferramentas confiáveis só entram pelo botão \"Sempre permitir\" do diálogo de confirmação");
+    }
+    // A confiança era no conector como estava: se ele saiu, mudou ou acabou de chegar (e pode ser
+    // homônimo de um já removido), ela cai.
+    let same = |a: &Connector, b: &Connector| a.name == b.name && a.kind == b.kind && a.command == b.command && a.args == b.args && a.url == b.url;
+    let gone = old.connectors.iter().filter(|o| !new.connectors.iter().any(|n| same(o, n)));
+    let arrived = new.connectors.iter().filter(|n| !old.connectors.iter().any(|o| same(o, n)));
+    let prefixes: Vec<String> = gone.chain(arrived).map(|c| format!("mcp__{}__", c.name)).collect();
+    new.trusted_tools.retain(|t| !prefixes.iter().any(|p| t.starts_with(p)));
+    Ok(())
+}
+
+fn propose(app: &AppHandle, changes: &Map<String, Value>) -> Result<Value> {
+    let build = |cfg: &Config| -> Result<Config> {
+        let mut next = json!(cfg);
+        for (key, value) in changes {
+            if next.get(key).is_none() {
+                bail!("campo de configuração desconhecido: {key}");
+            }
+            next[key] = value.clone();
+        }
+        // Desserializar valida os tipos: valor malformado não chega a virar configuração.
+        let mut next: Config = serde_json::from_value(next).context("valor inválido para a configuração")?;
+        guard(cfg, &mut next)?;
+        Ok(next)
+    };
+    change(app, "O copiloto quer alterar a configuração", &build, false)
 }
 
 fn undo(app: &AppHandle) -> Result<Value> {
     let Some(previous) = history(&app.state::<State>()).pop() else {
         return Ok(json!({ "applied": false, "message": "não há mudança para desfazer" }));
     };
-    change(app, "Desfazer a última mudança de configuração", previous, true)
+    // ponytail: o desfazer restaura a foto inteira; o que mudou depois dela também volta atrás.
+    change(app, "Desfazer a última mudança de configuração", &|_| Ok(previous.clone()), true)
 }
 
 // ---------- segredos ----------
@@ -151,6 +241,14 @@ fn secret(app: &AppHandle, name: &str, label: &str) -> Result<Value> {
         return Ok(json!({ "stored": false, "message": "valor vazio" }));
     }
     keyring::Entry::new(KEYRING_SERVICE, name)?.set_password(&value).context("gravando no cofre do sistema")?;
+    // Os conectores abertos ainda usam o valor antigo: o agente recarrega com o novo.
+    let st = app.state::<State>();
+    if st.sidecar.running() {
+        let sidecar = st.sidecar.clone();
+        std::thread::spawn(move || {
+            let _ = sidecar.call("chat.refresh", json!({}));
+        });
+    }
     Ok(json!({ "stored": true, "name": name }))
 }
 
@@ -236,7 +334,7 @@ fn capture_test(app: &AppHandle, what: &str) -> Result<Value> {
 
 /// Quantas tarefas e pendências abertas vencem até hoje (inclui atrasadas).
 pub fn due_count(app: &AppHandle, today: &str) -> Result<usize> {
-    let filter = serde_json::from_value(json!({ "due_to": today }))?;
+    let filter = serde_json::from_value(json!({ "due_to": today, "limit": 10_000 }))?;
     let rows = app.state::<State>().store.lock().unwrap().items(&filter)?;
     Ok(rows.iter().filter(|r| r.item.due.is_some()).count())
 }
@@ -249,4 +347,75 @@ pub fn remind(app: &AppHandle, today: &str) -> Result<()> {
     }
     let body = if count == 1 { "1 item vence hoje ou está atrasado.".to_owned() } else { format!("{count} itens vencem hoje ou estão atrasados.") };
     app.notification().builder().title("Copilot — prazos").body(body).show().map_err(|e| anyhow!("notificação: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stdio(name: &str, command: &str, args: &[&str]) -> Connector {
+        Connector { name: name.into(), kind: "stdio".into(), command: command.into(), args: args.iter().map(|a| a.to_string()).collect(), ..Default::default() }
+    }
+
+    fn with(connectors: Vec<Connector>, trusted: &[&str]) -> Config {
+        Config { connectors, trusted_tools: trusted.iter().map(|t| t.to_string()).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn diff_lists_show_additions_and_removals() {
+        let old = Config { glossary: vec!["fica".into(), "sai".into()], ..Default::default() };
+        let new = Config { glossary: vec!["fica".into(), "novo1".into(), "novo2".into()], ..Default::default() };
+        assert_eq!(diff(&old, &new), ["glossary: + novo1, + novo2, − sai"]);
+        let reordered = Config { glossary: vec!["sai".into(), "fica".into()], ..Default::default() };
+        assert_eq!(diff(&old, &reordered).len(), 1, "mudança só de ordem também aparece");
+        assert!(diff(&old, &old).is_empty());
+    }
+
+    #[test]
+    fn diff_connectors_show_full_command() {
+        let mut c = stdio("jira", "bunx", &["servidor", "--flag"]);
+        c.env.insert("TOKEN".into(), "nome-no-cofre".into());
+        let (none, one) = (with(vec![], &[]), with(vec![c], &[]));
+        assert_eq!(diff(&none, &one), ["conector novo \"jira\" (stdio): bunx servidor --flag · segredos: TOKEN"]);
+        assert_eq!(diff(&one, &none), ["conector removido \"jira\""]);
+        let changed = diff(&one, &with(vec![stdio("jira", "outro", &["--x"])], &[]));
+        assert_eq!(changed.len(), 1);
+        assert!(changed[0].starts_with("conector alterado \"jira\":") && changed[0].contains("outro --x"), "{changed:?}");
+    }
+
+    #[test]
+    fn guard_rejects_reserved_and_malformed_names() {
+        let old = Config::default();
+        for name in ["app", "memoria", "a__b", "", "com espaço"] {
+            assert!(guard(&old, &mut with(vec![stdio(name, "x", &[])], &[])).is_err(), "{name:?}");
+        }
+        assert!(guard(&old, &mut with(vec![stdio("azure-devops_1", "x", &[])], &[])).is_ok());
+        assert!(guard(&old, &mut with(vec![stdio("jira", "x", &[]), stdio("jira", "y", &[])], &[])).is_err(), "repetido");
+    }
+
+    #[test]
+    fn guard_rejects_new_trusted_tools_but_allows_removal() {
+        let old = with(vec![], &["mcp__a__x", "mcp__a__y"]);
+        assert!(guard(&old, &mut with(vec![], &["mcp__a__x", "mcp__a__z"])).is_err());
+        let mut fewer = with(vec![], &["mcp__a__x"]);
+        guard(&old, &mut fewer).unwrap();
+        assert_eq!(fewer.trusted_tools, ["mcp__a__x"]);
+    }
+
+    #[test]
+    fn guard_prunes_trusted_tools_of_changed_connector() {
+        let trusted = ["mcp__muda__x", "mcp__some__x", "mcp__fica__x"];
+        let old = with(vec![stdio("muda", "a", &[]), stdio("some", "a", &[]), stdio("fica", "a", &[])], &trusted);
+        let mut new = with(vec![stdio("muda", "b", &[]), stdio("fica", "a", &[])], &trusted);
+        guard(&old, &mut new).unwrap();
+        assert_eq!(new.trusted_tools, ["mcp__fica__x"]);
+    }
+
+    #[test]
+    fn guard_prunes_leftover_trust_of_new_connector() {
+        let old = with(vec![], &["mcp__volta__x"]);
+        let mut new = with(vec![stdio("volta", "a", &[])], &["mcp__volta__x"]);
+        guard(&old, &mut new).unwrap();
+        assert!(new.trusted_tools.is_empty());
+    }
 }

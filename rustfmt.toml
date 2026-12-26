@@ -1,0 +1,2 @@
+# O repo usa linhas longas de propósito. Formatar tudo esconderia qualquer diff real.
+disable_all_formatting = true

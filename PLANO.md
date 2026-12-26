@@ -337,3 +337,19 @@ Fora da Fase 1: atalhos globais, painel flutuante, captura de tela, transcriçã
 - **Fase 2**: `stt` vira assinante do barramento; painel flutuante; atalhos; crate `screen` (`xcap` no Windows, portal no Linux); as duas ações rápidas registradas na nota.
 - **Fase 3**: ferramentas `config.*` com prévia, confirmação e desfazer; campo seguro + `keyring` (aqui entra a chave de API, se for o caso); MCP externo com confirmação em toda escrita via `canUseTool`; primeiro uso guiado; briefing diário. Opção de herdar os servidores MCP que você já tem no Claude Code.
 - **Fase 4**: captura periódica de tela com os controles de custo de 5.5; diarização dos "Outros" por pessoa; glossário que aprende com suas correções; nome da reunião vindo da agenda.
+
+---
+
+## 8. Divergências entre este plano e o código (2026-12-25)
+
+O texto acima é o plano como foi aprovado. Estes pontos não foram implementados como escritos:
+
+| Onde no PLANO | O que promete | O que o código faz | Situação |
+|---|---|---|---|
+| §4.3, linha 141 | "deixo um ajuste de offset por trilha na config" | não existe o campo | não implementado; sem medição que peça |
+| §4.3, linha 143 | deduplicação com "Limiar configurável" | constante em `crates/stt/src/lib.rs` (`ECHO_SIMILARITY`) | não implementado; sem medição que peça |
+| §4.4, linha 155 | `participantes: [Eu, Outros]` no frontmatter | não é gravado | não implementado |
+| §4.5, linha 196 | entrada validada "contra o esquema" nos dois lados | só parcialmente: o Rust tipa as respostas; o sidecar usa `any` | parcial; os dois lados são distribuídos juntos |
+| §5.4, linha 257 | ociosidade do sidecar "(5 min, configurável)" | constante de 5 min | não implementado; sem medição que peça |
+| §5.5, linha 260 | reduzir a imagem "para ≤1568 px no lado maior" | a imagem vai inteira | não implementado; sem medição que peça |
+| §1, linha 47 | autenticação como configuração `auth = cli \| api_key` | só existe o login do CLI | não implementado; só é preciso se o app for distribuído a outras pessoas |

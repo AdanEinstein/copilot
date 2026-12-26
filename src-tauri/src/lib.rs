@@ -105,12 +105,15 @@ impl Default for Config {
     }
 }
 
-/// `state`: idle | recording | paused | transcribing | extracting | error
+/// `state`: idle | recording | paused | transcribing | extracting | discarding | error
+/// Só apresentação: quem impede trabalho simultâneo é `State::session` e `State::busy`.
 #[derive(Clone, Default, Serialize)]
 struct Status {
     state: &'static str,
     message: Option<String>,
     note: Option<String>,
+    /// Segundos gravados, sem contar pausas; 0 fora da gravação.
+    elapsed_secs: u64,
 }
 
 /// Transcrição durante a reunião: mais um assinante do barramento de áudio.
@@ -144,6 +147,8 @@ struct Recording {
     segments: Option<Vec<stt::Segment>>,
     actions: Vec<Action>,
     screens: Vec<Screen>,
+    /// Problema da gravação que não impede a nota, mas o usuário precisa saber.
+    warning: Option<String>,
 }
 
 /// Janela de transcrição enviada às ações ao vivo, em segundos.
@@ -165,7 +170,14 @@ pub(crate) struct State {
     store: Mutex<Store>,
     asks: Mutex<HashMap<u64, Ask>>,
     next_ask: AtomicU64,
+    /// Não trave na thread principal: quem segura isto pode estar esperando por ela
+    /// (bandeja, atalhos).
     session: Mutex<Option<Session>>,
+    /// Pipeline, importação ou descarte em curso. Tome com `swap(true)` segurando
+    /// `session` e solte em todo caminho de saída (veja `conclude`).
+    busy: AtomicBool,
+    /// Posição atual no WAV do microfone, em segundos (o relógio para nas pausas).
+    recorded_secs: AtomicU64,
     status: Mutex<Status>,
     sidecar: Arc<Sidecar>,
     toggle: MenuItem<Wry>,
@@ -176,9 +188,30 @@ fn text(e: anyhow::Error) -> String {
     format!("{e:#}")
 }
 
+static LOG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Registra no terminal e em `copilot.log`: o app instalado não tem terminal para olhar.
+/// Nunca passe texto de transcrição nem de nota.
+fn log(msg: &str) {
+    use std::io::Write;
+    eprintln!("{msg}");
+    if let Some(mut file) = LOG.get().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok()) {
+        let _ = writeln!(file, "{} {msg}", Local::now().format("%Y-%m-%d %H:%M:%S"));
+    }
+}
+
+/// Arquivo de registro, para o agente escrever nele também.
+pub(crate) fn log_path() -> Option<PathBuf> {
+    LOG.get().cloned()
+}
+
+fn elapsed(st: &State, state: &str) -> u64 {
+    if matches!(state, "recording" | "paused") { st.recorded_secs.load(Relaxed) } else { 0 }
+}
+
 fn set_status(app: &AppHandle, state: &'static str, message: Option<String>, note: Option<String>) {
     let st = app.state::<State>();
-    let status = Status { state, message, note };
+    let status = Status { state, message, note, elapsed_secs: elapsed(&st, state) };
     *st.status.lock().unwrap() = status.clone();
     // Indicador visível enquanto grava: ícone e item da bandeja mudam.
     let recording = matches!(state, "recording" | "paused");
@@ -186,9 +219,60 @@ fn set_status(app: &AppHandle, state: &'static str, message: Option<String>, not
     if let Some(tray) = app.tray_by_id("main") {
         let icon = if recording { tauri::image::Image::from_bytes(include_bytes!("../icons/rec.png")).ok() } else { app.default_window_icon().cloned() };
         let _ = tray.set_icon(icon);
-        let _ = tray.set_tooltip(Some(if recording { "Copilot — gravando" } else { "Copilot" }));
+        let _ = tray.set_tooltip(Some(match state {
+            "recording" => "Copilot — gravando",
+            "paused" => "Copilot — pausado",
+            _ => "Copilot",
+        }));
     }
     let _ = app.emit("status", status);
+}
+
+/// Mostra um aviso sem trocar o estado: quem avisa não sabe se a gravação já mudou de fase.
+fn notice(app: &AppHandle, message: String) {
+    let st = app.state::<State>();
+    let status = {
+        let mut status = st.status.lock().unwrap();
+        (status.message, status.note, status.elapsed_secs) = (Some(message), None, elapsed(&st, status.state));
+        status.clone()
+    };
+    let _ = app.emit("status", status);
+}
+
+/// Solta `busy` e mostra o estado final. Segura `session` para uma gravação que comece
+/// neste instante não ter o "recording" dela coberto por este status.
+fn conclude(app: &AppHandle, state: &'static str, message: Option<String>, note: Option<String>) {
+    let st = app.state::<State>();
+    let _session = st.session.lock().unwrap();
+    st.busy.store(false, Relaxed);
+    set_status(app, state, message, note);
+}
+
+/// Fim de um pipeline: nota pronta (com ou sem aviso) ou erro.
+fn conclude_note(app: &AppHandle, outcome: Result<(String, Option<String>)>) {
+    let body = match outcome {
+        Ok((path, warning)) => {
+            conclude(app, "idle", warning, Some(path));
+            "Nota pronta.".to_owned()
+        }
+        Err(e) => {
+            conclude(app, "error", Some(format!("{e:#}")), None);
+            format!("A nota falhou: {e:#}")
+        }
+    };
+    notify_if_closed(app, &body);
+}
+
+fn notify(app: &AppHandle, title: &str, body: &str) {
+    use tauri_plugin_notification::NotificationExt;
+    let _ = app.notification().builder().title(title).body(body).show();
+}
+
+/// Com a janela aberta o status já mostra; só na bandeja, ninguém ficaria sabendo.
+fn notify_if_closed(app: &AppHandle, body: &str) {
+    if app.get_webview_window("main").is_none() {
+        notify(app, "Copilot", body);
+    }
 }
 
 // ---------- gravação ----------
@@ -199,7 +283,7 @@ fn start(app: &AppHandle) -> Result<()> {
     if session.is_some() {
         bail!("já existe uma gravação em andamento");
     }
-    if matches!(st.status.lock().unwrap().state, "transcribing" | "extracting") {
+    if st.busy.load(Relaxed) {
         bail!("aguarde a nota da reunião anterior ficar pronta");
     }
     let started = Local::now();
@@ -212,20 +296,32 @@ fn start(app: &AppHandle) -> Result<()> {
         let (rx, segments, models, emitter) = (bus.subscribe(), Arc::new(Mutex::new(Vec::new())), st.models.clone(), app.clone());
         let (out, model) = (segments.clone(), cfg.stt_model.clone());
         let worker = std::thread::spawn(move || {
-            stt::Transcriber::new(&models, &model)?.run(rx, |s| {
-                let _ = emitter.emit("live-segment", json!({ "secs": s.start as u64, "speaker": speaker(s.track), "text": s.text }));
-                out.lock().unwrap().push(s);
-            })
+            // O `Transcriber` morre dentro do `and_then`: só depois disso há memória a devolver.
+            let done = stt::Transcriber::new(&models, &model).and_then(|t| {
+                t.run(rx, |s| {
+                    let _ = emitter.emit("live-segment", json!({ "secs": s.start as u64, "speaker": speaker(s.track), "text": s.text }));
+                    out.lock().unwrap().push(s);
+                })
+            });
+            release_memory();
+            done
         });
         Live { segments, worker }
     });
     let (wav_rx, level_rx, out) = (bus.subscribe(), bus.subscribe(), dir.clone());
-    let writer = std::thread::spawn(move || audio::record_wav(wav_rx, &out));
+    let writer_dead = Arc::new(AtomicBool::new(false));
+    let dead = writer_dead.clone();
+    let writer = std::thread::spawn(move || audio::record_wav(wav_rx, &out).inspect_err(|_| dead.store(true, Relaxed)));
     let (meter, began, heard) = (app.clone(), Instant::now(), Arc::new(AtomicU64::new(0)));
     let loud = heard.clone();
+    st.recorded_secs.store(0, Relaxed);
     std::thread::spawn(move || {
+        let st = meter.state::<State>();
         let (mut peak, mut last) = ([0f32; 2], Instant::now());
         for chunk in level_rx {
+            if chunk.track == Track::Mic {
+                st.recorded_secs.store((chunk.start + chunk.samples.len() as u64) / RATE as u64, Relaxed);
+            }
             let rms = (chunk.samples.iter().map(|s| s * s).sum::<f32>() / chunk.samples.len().max(1) as f32).sqrt();
             if chunk.track == Track::System && rms > 0.01 {
                 loud.store(began.elapsed().as_millis() as u64, Relaxed);
@@ -252,33 +348,69 @@ fn start(app: &AppHandle) -> Result<()> {
         let (sidecar, model) = (st.sidecar.clone(), cfg.model_live.clone());
         std::thread::spawn(move || {
             if let Err(e) = sidecar.call("live.warm", json!({ "model": model })) {
-                eprintln!("pré-aquecimento do agente falhou: {e:#}");
+                log(&format!("pré-aquecimento do agente falhou: {e:#}"));
             }
         });
     }
     let has_live = live.is_some();
     let (screens, paused, stopped) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-    let watch = cfg.screen_context || std::env::var("COPILOT_SCREEN_CONTEXT").is_ok();
+    // Só erros do dispositivo: bloco descartado por pico de carga não é "desconectado".
+    let (watched, errors, over) = (app.clone(), capture.stream_errors.clone(), stopped.clone());
+    std::thread::spawn(move || watch_audio(&watched, has_live, &errors, &writer_dead, &over));
+    // A variável é só do autoteste: no app instalado, ver a tela depende só da configuração.
+    let watch = cfg.screen_context || (cfg!(debug_assertions) && std::env::var("COPILOT_SCREEN_CONTEXT").is_ok());
     if watch && live.is_some() {
         let (app, dir, model, interval) = (app.clone(), dir.clone(), cfg.model_live.clone(), cfg.screen_interval_secs.max(5));
         let (screens, paused, stopped) = (screens.clone(), paused.clone(), stopped.clone());
-        std::thread::spawn(move || watch_screen(&app, &dir, began, interval, &model, &stopped, &paused, &screens));
+        std::thread::spawn(move || watch_screen(&app, &dir, interval, &model, &stopped, &paused, &screens));
     }
     *session = Some(Session { capture, dir, started, writer, live, actions: Arc::default(), screens, began, heard, paused, stopped });
+    // Ainda com `session`: um "parar" logo em seguida não pode ter o status dele coberto por este.
+    set_status(app, "recording", None, None);
+    if has_live && !stt::is_ready(&st.models, &cfg.stt_model) {
+        notice(app, "Baixando o modelo de transcrição (~640 MB). A gravação continua; as falas aparecem quando o download terminar.".into());
+    }
     drop(session);
     if has_live {
         show_panel(app);
         register_hotkeys(app, &cfg); // liga os atalhos das ações ao vivo
     }
-    set_status(app, "recording", None, None);
     Ok(())
+}
+
+/// Vigia da gravação: avisa uma vez, durante a reunião, se o disco ou a captura falhar.
+fn watch_audio(app: &AppHandle, live: bool, errors: &AtomicU64, writer_dead: &AtomicBool, stopped: &AtomicBool) {
+    let disk = if live {
+        "O áudio parou de ser gravado em disco (disco cheio?). A transcrição ao vivo continua: pare a reunião para salvar a nota."
+    } else {
+        "O áudio parou de ser gravado em disco (disco cheio?). A transcrição ao vivo está desligada: o que for dito daqui em diante não será guardado."
+    };
+    // Notifica com ou sem janela: durante a reunião ninguém está olhando para o app.
+    let warn = |message: &str| {
+        notice(app, message.into());
+        notify(app, "Copilot — gravação", message);
+    };
+    let (mut disk_warned, mut capture_warned) = (false, false);
+    loop {
+        std::thread::sleep(Duration::from_secs(2));
+        if stopped.load(Relaxed) {
+            return;
+        }
+        if !disk_warned && writer_dead.load(Relaxed) {
+            disk_warned = true;
+            warn(disk);
+        }
+        if !capture_warned && errors.load(Relaxed) > 0 {
+            capture_warned = true;
+            warn("Problema na captura de áudio (dispositivo desconectado?). Confira o microfone e a saída de som.");
+        }
+    }
 }
 
 /// Contexto de tela: a cada intervalo captura a tela inteira e, só quando ela mudou,
 /// pede ao agente uma descrição curta. A nota guarda o texto; a imagem fica na pasta
 /// da sessão e some com o áudio bruto.
-#[allow(clippy::too_many_arguments)]
-fn watch_screen(app: &AppHandle, dir: &Path, began: Instant, interval: u64, model: &str, stopped: &AtomicBool, paused: &AtomicBool, screens: &Mutex<Vec<Screen>>) {
+fn watch_screen(app: &AppHandle, dir: &Path, interval: u64, model: &str, stopped: &AtomicBool, paused: &AtomicBool, screens: &Mutex<Vec<Screen>>) {
     // Só para o autoteste (build de debug): quadros prontos no lugar da captura real.
     let mut frames: Vec<PathBuf> = match std::env::var("COPILOT_SELFTEST_SCREEN_DIR") {
         Ok(d) if cfg!(debug_assertions) => std::fs::read_dir(d).map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default(),
@@ -298,13 +430,15 @@ fn watch_screen(app: &AppHandle, dir: &Path, began: Instant, interval: u64, mode
                 Ok(print) => print,
                 Err(e) => {
                     // Sem insistir: cada tentativa negada pode abrir outro pedido de permissão.
-                    set_status(app, "recording", Some(format!("Contexto de tela desligado nesta reunião: {e:#}")), None);
+                    if !stopped.load(Relaxed) {
+                        notice(app, format!("Contexto de tela desligado nesta reunião: {e:#}"));
+                    }
                     return;
                 }
             };
             if last.as_ref().is_none_or(|before| screen::changed(before, &print)) {
                 last = Some(print);
-                let secs = began.elapsed().as_secs();
+                let secs = app.state::<State>().recorded_secs.load(Relaxed); // mesmo relógio das falas
                 match app.state::<State>().sidecar.call("screen.describe", json!({ "image": shot, "model": model })) {
                     Ok(reply) => {
                         let text = reply["text"].as_str().unwrap_or_default().trim().to_owned();
@@ -313,7 +447,7 @@ fn watch_screen(app: &AppHandle, dir: &Path, began: Instant, interval: u64, mode
                             screens.lock().unwrap().push(Screen { secs, text });
                         }
                     }
-                    Err(e) => eprintln!("descrição da tela falhou: {e:#}"),
+                    Err(e) => log(&format!("descrição da tela falhou: {e:#}")),
                 }
             } else {
                 let _ = std::fs::remove_file(&shot); // tela igual: nada a guardar
@@ -337,29 +471,47 @@ fn finish(app: &AppHandle) -> Result<Recording> {
     if let Some(panel) = app.get_webview_window("panel") {
         let _ = panel.close();
     }
-    register_hotkeys(app, &st.cfg.lock().unwrap().clone()); // desliga os das ações ao vivo
+    // Clone antes: `register_hotkeys` trava `session`, e `start` trava `session` e depois `cfg`.
+    let cfg = st.cfg.lock().unwrap().clone();
+    register_hotkeys(app, &cfg); // desliga os das ações ao vivo
     st.sidecar.keep_alive.store(false, Relaxed);
     if st.sidecar.running() {
         let _ = st.sidecar.call("live.stop", json!({}));
     }
-    s.writer.join().map_err(|_| anyhow!("o gravador de áudio falhou"))??;
+    let writer_error = match s.writer.join() {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(format!("{e:#}")),
+        Err(_) => Some("o gravador de áudio falhou".into()),
+    };
     // O barramento fechou: a transcrição ao vivo termina as falas pendentes e encerra.
     let segments = s.live.and_then(|l| match l.worker.join() {
         Ok(Ok(())) => Some(std::mem::take(&mut *l.segments.lock().unwrap())),
         Ok(Err(e)) => {
-            eprintln!("transcrição ao vivo falhou, refazendo do áudio gravado: {e:#}");
+            log(&format!("transcrição ao vivo falhou, refazendo do áudio gravado: {e:#}"));
             None
         }
         Err(_) => None,
     });
     let actions = std::mem::take(&mut *s.actions.lock().unwrap());
     let screens = std::mem::take(&mut *s.screens.lock().unwrap());
-    Ok(Recording { dir: s.dir, started: s.started, segments, actions, screens })
+    let warning = match writer_error {
+        Some(e) if segments.is_none() => bail!("o áudio não foi gravado por inteiro: {e}; o que sobrou está em {}", s.dir.display()),
+        Some(e) => Some(format!("O áudio em disco ficou incompleto ({e}); a nota veio da transcrição ao vivo.")),
+        None => None,
+    };
+    Ok(Recording { dir: s.dir, started: s.started, segments, actions, screens, warning })
 }
 
 fn stop(app: &AppHandle) -> Result<()> {
-    if app.state::<State>().session.lock().unwrap().is_none() {
-        bail!("nenhuma gravação em andamento");
+    let st = app.state::<State>();
+    {
+        let session = st.session.lock().unwrap();
+        if session.is_none() {
+            bail!("nenhuma gravação em andamento");
+        }
+        if st.busy.swap(true, Relaxed) {
+            bail!("a gravação já está sendo finalizada");
+        }
     }
     set_status(app, "transcribing", None, None);
     let app = app.clone();
@@ -368,10 +520,7 @@ fn stop(app: &AppHandle) -> Result<()> {
             let dir = rec.dir.clone();
             process(&app, rec).map_err(|e| e.context(format!("o áudio ficou em {}", dir.display())))
         });
-        match outcome {
-            Ok((path, warning)) => set_status(&app, "idle", warning, Some(path)),
-            Err(e) => set_status(&app, "error", Some(format!("{e:#}")), None),
-        }
+        conclude_note(&app, outcome);
     });
     Ok(())
 }
@@ -383,23 +532,34 @@ fn record_start(app: AppHandle) -> Cmd<()> {
 
 #[tauri::command(async)]
 fn record_pause(app: AppHandle, paused: bool) -> Cmd<()> {
-    match app.state::<State>().session.lock().unwrap().as_ref() {
-        Some(s) => {
-            s.capture.set_paused(paused);
-            s.paused.store(paused, Relaxed);
-        }
-        None => return Err("nenhuma gravação em andamento".into()),
+    let st = app.state::<State>();
+    let session = st.session.lock().unwrap();
+    let Some(s) = session.as_ref() else { return Err("nenhuma gravação em andamento".into()) };
+    if st.busy.load(Relaxed) {
+        return Err("a gravação já está sendo finalizada".into());
     }
+    s.capture.set_paused(paused);
+    s.paused.store(paused, Relaxed);
     set_status(&app, if paused { "paused" } else { "recording" }, None, None);
     Ok(())
 }
 
 #[tauri::command(async)]
 fn record_discard(app: AppHandle) -> Cmd<()> {
-    let dir = finish(&app).map_err(text)?.dir;
-    std::fs::remove_dir_all(&dir).map_err(|e| format!("apagando {}: {e}", dir.display()))?;
-    set_status(&app, "idle", Some("Gravação descartada.".into()), None);
-    Ok(())
+    let st = app.state::<State>();
+    let dir = {
+        let session = st.session.lock().unwrap();
+        let Some(s) = session.as_ref() else { return Err("nenhuma gravação em andamento".into()) };
+        if st.busy.swap(true, Relaxed) {
+            return Err("a gravação já está sendo finalizada".into());
+        }
+        s.dir.clone()
+    };
+    set_status(&app, "discarding", None, None);
+    let _ = finish(&app); // falha do gravador não importa: o áudio vai embora de qualquer jeito
+    let removed = std::fs::remove_dir_all(&dir).map_err(|e| format!("apagando {}: {e}", dir.display()));
+    conclude(&app, "idle", removed.is_ok().then(|| "Gravação descartada.".into()), None);
+    removed
 }
 
 #[tauri::command(async)]
@@ -414,17 +574,36 @@ unsafe extern "C" {
     fn malloc_trim(pad: usize) -> i32;
 }
 
+/// A glibc segura a memória que o modelo liberou (medido: +180 MB em repouso
+/// depois de uma reunião). Devolve ao sistema.
+fn release_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        malloc_trim(0);
+    }
+}
+
+/// Marca, na pasta da sessão, que a nota existe (guarda o caminho dela). Sem o marcador o
+/// áudio nunca é apagado sozinho e a sessão aparece em `sessions_pending`.
+const NOTE_MARKER: &str = "nota.txt";
+
+/// Duração pelo tamanho do maior WAV (16 kHz, 16 bits, mono; 44 bytes de cabeçalho),
+/// arredondada para cima: 0 quer dizer que não há áudio.
+fn wav_minutes(dir: &Path) -> u32 {
+    let bytes = Track::ALL.iter().filter_map(|t| std::fs::metadata(dir.join(t.file())).ok()).map(|m| m.len().saturating_sub(44)).max().unwrap_or(0);
+    (bytes as f64 / (RATE as f64 * 2.0) / 60.0).ceil() as u32
+}
+
 /// Transcreve, salva a nota só com a transcrição e depois tenta a extração.
-/// Devolve o caminho da nota e, se a extração falhou, o aviso.
+/// Devolve o caminho da nota e, se a gravação ou a extração falhou, o aviso.
 fn process(app: &AppHandle, rec: Recording) -> Result<(String, Option<String>)> {
     let st = app.state::<State>();
     let cfg = st.cfg.lock().unwrap().clone();
     let (dir, started) = (&rec.dir, rec.started);
-    set_status(app, "transcribing", None, None);
+    let download = rec.segments.is_none() && !stt::is_ready(&st.models, &cfg.stt_model);
+    set_status(app, "transcribing", download.then(|| "Baixando o modelo de transcrição (~640 MB)…".into()), None);
 
-    // Duração pelo tamanho do WAV (16 kHz, 16 bits, mono; 44 bytes de cabeçalho).
-    let bytes = Track::ALL.iter().filter_map(|t| std::fs::metadata(dir.join(t.file())).ok()).map(|m| m.len().saturating_sub(44)).max().unwrap_or(0);
-    let secs = bytes as f64 / (RATE as f64 * 2.0);
+    let duration_min = wav_minutes(dir);
     let segments = match rec.segments {
         // Com a transcrição ao vivo ligada o trabalho já foi feito durante a reunião.
         Some(segments) => segments,
@@ -433,18 +612,12 @@ fn process(app: &AppHandle, rec: Recording) -> Result<(String, Option<String>)> 
             let transcriber = stt::Transcriber::new(&st.models, &cfg.stt_model)?;
             let mut segments = Vec::new();
             for track in Track::ALL.into_iter().filter(|t| dir.join(t.file()).exists()) {
-                let chunks: Vec<_> = audio::read_wav(&dir.join(track.file()), track)?.collect();
-                transcriber.run(chunks, |s| segments.push(s))?;
+                transcriber.run(audio::read_wav(&dir.join(track.file()), track)?, |s| segments.push(s))?;
             }
             segments
         }
     };
-    // A glibc segura a memória que o modelo liberou (medido: +180 MB em repouso
-    // depois de uma reunião). Devolve ao sistema.
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    unsafe {
-        malloc_trim(0);
-    }
+    release_memory();
     let lines: Vec<Line> = stt::merge(segments)
         .into_iter()
         .enumerate()
@@ -458,7 +631,7 @@ fn process(app: &AppHandle, rec: Recording) -> Result<(String, Option<String>)> 
     for (n, action) in actions.iter_mut().enumerate() {
         if let Some(shot) = action.image.take() {
             let rel = format!("Reuniões/anexos/{}-{}.png", started.format("%Y%m%d-%H%M%S"), n + 1);
-            let dest = Path::new(&cfg.notes_dir).join(&rel);
+            let dest = st.store.lock().unwrap().dir().join(&rel);
             std::fs::create_dir_all(dest.parent().unwrap())?;
             std::fs::copy(&shot, &dest).with_context(|| format!("copiando o recorte {shot}"))?;
             action.image = Some(rel);
@@ -468,7 +641,7 @@ fn process(app: &AppHandle, rec: Recording) -> Result<(String, Option<String>)> 
         title: format!("Reunião de {}", started.format("%d-%m-%Y %Hh%M")),
         date: started.format("%Y-%m-%d").to_string(),
         start: started.format("%H:%M").to_string(),
-        duration_min: (secs / 60.0).ceil() as u32,
+        duration_min,
         actions,
         screens: rec.screens,
         lines,
@@ -476,19 +649,30 @@ fn process(app: &AppHandle, rec: Recording) -> Result<(String, Option<String>)> 
     };
     // Salva antes de chamar o modelo: sem rede, a transcrição já está garantida.
     let raw = st.store.lock().unwrap().save(&note)?;
+    let _ = std::fs::write(dir.join(NOTE_MARKER), &raw);
 
     set_status(app, "extracting", None, None);
     match extract(app, &cfg, &mut note).and_then(|()| replace(&st, &raw, &note)) {
-        Ok(path) => Ok((path, None)),
-        Err(e) => Ok((raw, Some(format!("Nota salva só com a transcrição; a extração falhou: {e:#}. Use \"Extrair de novo\".")))),
+        Ok(path) => Ok((path, rec.warning)),
+        Err(e) => {
+            let failed = format!("Nota salva só com a transcrição; a extração falhou: {e:#}. Use \"Extrair de novo\".");
+            Ok((raw, Some(rec.warning.into_iter().chain([failed]).collect::<Vec<_>>().join(" "))))
+        }
     }
 }
 
 /// Troca o arquivo `old` pela nota atualizada (o título pode ter mudado o nome).
 fn replace(st: &State, old: &str, note: &Note) -> Result<String> {
-    let store = st.store.lock().unwrap();
-    std::fs::remove_file(store.dir().join(old))?;
-    store.save(note)
+    st.store.lock().unwrap().replace(old, note)
+}
+
+/// Mantém concluído, na lista refeita, o item que já estava: mesmo tipo e mesmo texto ou
+/// mesmas falas de origem (o modelo costuma reescrever o texto).
+fn inherit_done(old: &[Item], new: &mut [Item]) {
+    let key = |i: &Item| i.text.trim().to_lowercase();
+    for item in new {
+        item.done |= old.iter().any(|o| o.done && o.kind == item.kind && (key(o) == key(item) || (!o.sources.is_empty() && o.sources == item.sources)));
+    }
 }
 
 #[derive(Deserialize)]
@@ -528,7 +712,7 @@ fn extract(app: &AppHandle, cfg: &Config, note: &mut Note) -> Result<()> {
         .collect();
     let rejected = note.reject_unsourced();
     if !rejected.is_empty() {
-        eprintln!("extração: {} item(ns) descartado(s) por não apontarem para uma fala real", rejected.len());
+        log(&format!("extração: {} item(ns) descartado(s) por não apontarem para uma fala real", rejected.len()));
     }
     Ok(())
 }
@@ -538,32 +722,129 @@ fn extract(app: &AppHandle, cfg: &Config, note: &mut Note) -> Result<()> {
 #[tauri::command(async)]
 fn import_audio(app: AppHandle, path: String) -> Cmd<()> {
     let st = app.state::<State>();
-    if st.session.lock().unwrap().is_some() || matches!(st.status.lock().unwrap().state, "transcribing" | "extracting") {
-        return Err("termine a gravação ou a nota em andamento antes de importar".into());
+    {
+        let session = st.session.lock().unwrap();
+        if session.is_some() || st.busy.swap(true, Relaxed) {
+            return Err("termine a gravação ou a nota em andamento antes de importar".into());
+        }
     }
+    set_status(&app, "transcribing", Some("Convertendo o arquivo…".into()), None);
     let started = Local::now();
     let dir = st.data.join("sessions").join(format!("{}-importado", started.format("%Y%m%d-%H%M%S")));
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    if let Err(e) = convert(&path, &dir) {
+        // O original continua com o usuário: a pasta pela metade não serve para nada.
+        let _ = std::fs::remove_dir_all(&dir);
+        conclude(&app, "idle", None, None);
+        return Err(text(e));
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let rec = Recording { dir, started, segments: None, actions: vec![], screens: vec![], warning: None };
+        conclude_note(&app, process(&app, rec));
+    });
+    Ok(())
+}
+
+/// Converte `path` para o WAV da trilha do sistema em `dir`.
+fn convert(path: &str, dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
     // ponytail: o ffmpeg do sistema faz a conversão; sem ele, só o que já gravamos aqui.
     let converted = std::process::Command::new("ffmpeg")
-        .args(["-loglevel", "error", "-y", "-i", &path, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
+        .args(["-loglevel", "error", "-y", "-i", path, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
         .arg(dir.join(Track::System.file()))
         .status();
     match converted {
-        Ok(status) if status.success() => {}
-        Ok(_) => return Err(format!("o ffmpeg não conseguiu ler {path}")),
-        Err(_) => return Err("para importar gravações é preciso ter o ffmpeg instalado".into()),
+        Ok(status) if status.success() => Ok(()),
+        Ok(_) => bail!("o ffmpeg não conseguiu ler {path}"),
+        Err(_) => bail!("para importar gravações é preciso ter o ffmpeg instalado"),
+    }
+}
+
+// ---------- sessões sem nota ----------
+
+#[derive(Serialize)]
+struct PendingSession {
+    name: String,
+    /// `AAAA-MM-DD HH:MM`
+    started: String,
+    minutes: u32,
+}
+
+/// Início da gravação, pelos 15 primeiros caracteres do nome da pasta.
+fn session_started(name: &str) -> Option<DateTime<Local>> {
+    chrono::NaiveDateTime::parse_from_str(name.get(..15)?, "%Y%m%d-%H%M%S").ok()?.and_local_timezone(Local).earliest()
+}
+
+/// O nome vem da interface e vira caminho a ler ou apagar: tem que ser uma pasta de `sessions`.
+/// "." passaria pela checagem de ".." e apagaria todas; ":" troca de unidade no Windows.
+fn valid_session_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && !name.contains("..") && !name.contains(['/', '\\', ':'])
+}
+
+/// Gravações com áudio em disco que não viraram nota, da mais nova para a mais antiga.
+#[tauri::command(async)]
+fn sessions_pending(app: AppHandle) -> Vec<PendingSession> {
+    let st = app.state::<State>();
+    let active = {
+        let session = st.session.lock().unwrap();
+        // A sessão em processamento também está sem marcador: não é pendência ainda.
+        if st.busy.load(Relaxed) {
+            return vec![];
+        }
+        session.as_ref().map(|s| s.dir.clone())
+    };
+    let Ok(entries) = std::fs::read_dir(st.data.join("sessions")) else { return vec![] };
+    let mut pending: Vec<PendingSession> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|dir| dir.is_dir() && Some(dir) != active.as_ref() && !dir.join(NOTE_MARKER).exists())
+        .filter_map(|dir| {
+            let (name, minutes) = (dir.file_name()?.to_str()?.to_owned(), wav_minutes(&dir));
+            let started = session_started(&name).map(|d| d.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default();
+            (minutes > 0).then_some(PendingSession { name, started, minutes })
+        })
+        .collect();
+    pending.sort_by(|a, b| b.name.cmp(&a.name));
+    pending
+}
+
+/// Refaz a nota a partir do áudio que ficou em disco.
+#[tauri::command(async)]
+fn session_reprocess(app: AppHandle, name: String) -> Cmd<()> {
+    let st = app.state::<State>();
+    let dir = st.data.join("sessions").join(&name);
+    if !valid_session_name(&name) || !dir.is_dir() {
+        return Err(format!("sessão não encontrada: {name}"));
+    }
+    {
+        let session = st.session.lock().unwrap();
+        if session.is_some() || st.busy.swap(true, Relaxed) {
+            return Err("termine a gravação ou a nota em andamento antes de refazer esta".into());
+        }
     }
     set_status(&app, "transcribing", None, None);
     let app = app.clone();
     std::thread::spawn(move || {
-        let rec = Recording { dir, started, segments: None, actions: vec![], screens: vec![] };
-        match process(&app, rec) {
-            Ok((path, warning)) => set_status(&app, "idle", warning, Some(path)),
-            Err(e) => set_status(&app, "error", Some(format!("{e:#}")), None),
-        }
+        let started = session_started(&name).unwrap_or_else(Local::now);
+        let rec = Recording { dir, started, segments: None, actions: vec![], screens: vec![], warning: None };
+        conclude_note(&app, process(&app, rec));
     });
     Ok(())
+}
+
+#[tauri::command(async)]
+fn session_delete(app: AppHandle, name: String) -> Cmd<()> {
+    if !valid_session_name(&name) {
+        return Err(format!("sessão não encontrada: {name}"));
+    }
+    let st = app.state::<State>();
+    let dir = st.data.join("sessions").join(&name);
+    // Segura `session` até o fim: nada começa a usar a pasta enquanto ela é apagada.
+    let session = st.session.lock().unwrap();
+    if st.busy.load(Relaxed) || session.as_ref().is_some_and(|s| s.dir == dir) {
+        return Err("esta gravação pode estar em uso; espere terminar para apagar".into());
+    }
+    std::fs::remove_dir_all(&dir).map_err(|e| format!("apagando {}: {e}", dir.display()))
 }
 
 // ---------- notas ----------
@@ -594,7 +875,20 @@ fn note_reextract(app: AppHandle, path: String) -> Cmd<String> {
     let st = app.state::<State>();
     let cfg = st.cfg.lock().unwrap().clone();
     let mut note = load_note(&st, &path).map_err(text)?;
-    extract(&app, &cfg, &mut note).and_then(|()| replace(&st, &path, &note)).map_err(text)
+    let old = note.items.clone();
+    extract(&app, &cfg, &mut note).map_err(text)?;
+    inherit_done(&old, &mut note.items);
+    backup(&st, &path).and_then(|()| replace(&st, &path, &note)).map_err(text)
+}
+
+/// Copia a nota como está em disco para `data/backups` antes de ela ser refeita.
+fn backup(st: &State, path: &str) -> Result<()> {
+    let dir = st.data.join("backups");
+    std::fs::create_dir_all(&dir)?;
+    let current = st.store.lock().unwrap().dir().join(path);
+    let name = current.file_name().context("nota sem nome de arquivo")?.to_string_lossy().into_owned();
+    std::fs::copy(&current, dir.join(format!("{}-{name}", Local::now().format("%Y%m%d-%H%M%S")))).context("copiando a nota antes de refazer")?;
+    Ok(())
 }
 
 #[tauri::command(async)]
@@ -722,13 +1016,17 @@ fn chat_send(app: AppHandle, text: String, kind: Option<String>) -> Cmd<Value> {
     let model = st.cfg.lock().unwrap().model_quality.clone();
     let now = Local::now();
     let today = format!("{} ({})", now.format("%Y-%m-%d"), WEEKDAYS[now.weekday().num_days_from_monday() as usize]);
+    let reply = st.sidecar.call("chat.send", json!({ "thread": "main", "text": text, "kind": kind, "model": model, "today": today })).map_err(self::text)?;
     if kind.as_deref() == Some("onboarding") {
-        // Flag interna: a conversa guiada só é oferecida uma vez.
+        // Flag interna: a conversa guiada só é oferecida uma vez. Só depois da resposta, e
+        // relendo a configuração, que o agente pode ter mudado durante a conversa.
         let mut cfg = st.cfg.lock().unwrap().clone();
         cfg.onboarded = true;
-        apply_config(&app, cfg).map_err(self::text)?;
+        if let Err(e) = apply_config(&app, cfg) {
+            log(&format!("não consegui registrar o fim da conversa guiada: {e:#}"));
+        }
     }
-    st.sidecar.call("chat.send", json!({ "thread": "main", "text": text, "kind": kind, "model": model, "today": today })).map_err(self::text)
+    Ok(reply)
 }
 
 #[tauri::command(async)]
@@ -765,7 +1063,9 @@ fn on_sidecar(app: &AppHandle, method: &str, params: Value) -> Result<Value> {
 
 #[tauri::command(async)]
 fn status(app: AppHandle) -> Status {
-    app.state::<State>().status.lock().unwrap().clone()
+    let st = app.state::<State>();
+    let status = st.status.lock().unwrap().clone();
+    Status { elapsed_secs: elapsed(&st, status.state), ..status }
 }
 
 #[tauri::command(async)]
@@ -774,14 +1074,26 @@ fn config_get(app: AppHandle) -> Config {
 }
 
 /// Valida, grava e passa a usar a configuração. Devolve avisos que não impedem o uso.
-pub(crate) fn apply_config(app: &AppHandle, config: Config) -> Result<Vec<String>> {
+pub(crate) fn apply_config(app: &AppHandle, mut config: Config) -> Result<Vec<String>> {
     let st = app.state::<State>();
     if config.notes_dir.trim().is_empty() {
         bail!("a pasta das notas não pode ficar vazia");
     }
+    if let Some(rest) = config.notes_dir.strip_prefix("~/") {
+        config.notes_dir = app.path().home_dir()?.join(rest).to_string_lossy().into_owned();
+    }
+    if !Path::new(&config.notes_dir).is_absolute() {
+        bail!("use o caminho completo da pasta das notas");
+    }
+    // Nome errado apareceria só na hora de transcrever, com a reunião já acabada.
+    stt::check_model(&config.stt_model)?;
     // Abre a pasta nova antes de gravar: caminho inválido não vira configuração.
     let store = Store::open(Path::new(&config.notes_dir), &st.data.join("index.sqlite"))?;
-    std::fs::write(&st.config_file, serde_json::to_string_pretty(&config)?)?;
+    // Grava ao lado e renomeia: uma queda no meio não deixa a configuração pela metade.
+    let mut tmp = st.config_file.clone().into_os_string();
+    tmp.push(".tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(&config)?)?;
+    std::fs::rename(&tmp, &st.config_file)?;
     *st.store.lock().unwrap() = store;
     *st.cfg.lock().unwrap() = config.clone();
     // Conectores podem ter mudado: o agente recarrega na conversa em andamento.
@@ -794,12 +1106,10 @@ pub(crate) fn apply_config(app: &AppHandle, config: Config) -> Result<Vec<String
     Ok(register_hotkeys(app, &config))
 }
 
+/// Devolve os avisos; erro só quando os ajustes não foram salvos.
 #[tauri::command(async)]
-fn config_set(app: AppHandle, config: Config) -> Cmd<()> {
-    match apply_config(&app, config).map_err(text)? {
-        problems if problems.is_empty() => Ok(()),
-        problems => Err(format!("Ajustes salvos, mas: {}", problems.join("; "))),
-    }
+fn config_set(app: AppHandle, config: Config) -> Cmd<Vec<String>> {
+    apply_config(&app, config).map_err(text)
 }
 
 /// Perguntas do agente ainda sem resposta (confirmações e campos seguros).
@@ -809,8 +1119,8 @@ fn asks_pending(app: AppHandle) -> Vec<Value> {
 }
 
 #[tauri::command(async)]
-fn ask_reply(app: AppHandle, id: u64, value: Value) {
-    assist::reply(&app, id, value);
+fn ask_reply(app: AppHandle, id: u64, value: Value) -> Cmd<()> {
+    if assist::reply(&app, id, value) { Ok(()) } else { Err("A pergunta do copiloto expirou. Peça de novo no chat.".into()) }
 }
 
 // ---------- inicialização ----------
@@ -847,7 +1157,7 @@ fn show_panel(app: &AppHandle) {
         .content_protected(hidden)
         .build();
     if let Err(e) = built {
-        eprintln!("não consegui abrir o painel: {e}");
+        log(&format!("não consegui abrir o painel: {e}"));
     }
 }
 
@@ -872,7 +1182,29 @@ fn act(app: &AppHandle, what: &'static str) {
         };
         // Erro de ação ao vivo já foi para o painel; o de gravação vai para o status.
         if let (Some(e), "record") = (failed, what) {
-            set_status(&app, "error", Some(e), None);
+            // Com uma gravação aberta, o que falhou foi parar, não começar.
+            let recording = app.state::<State>().session.lock().unwrap().is_some();
+            notify_if_closed(&app, &if recording { e.clone() } else { format!("Gravação não começou: {e}") });
+            notice(&app, e);
+        }
+    });
+}
+
+/// Sai pela bandeja, a não ser que isso perca uma gravação ou nota em andamento.
+/// Em outra thread porque trava `session` (veja `State`).
+fn try_quit(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let st = app.state::<State>();
+        let in_use = {
+            let session = st.session.lock().unwrap();
+            session.is_some() || st.busy.load(Relaxed)
+        };
+        if in_use {
+            show_window(&app);
+            notice(&app, "Há uma gravação ou nota em andamento. Pare ou descarte antes de sair.".into());
+        } else {
+            app.exit(0);
         }
     });
 }
@@ -905,12 +1237,32 @@ fn register_hotkeys(app: &AppHandle, cfg: &Config) -> Vec<String> {
     problems
 }
 
-/// Apaga o áudio bruto das sessões mais antigas que o prazo de retenção.
-fn purge_old_audio(sessions: &Path, days: u64) {
+/// Uma vez só: dá o marcador às sessões gravadas antes de ele existir; sem isto todas virariam
+/// pendentes e nunca seriam apagadas. Efeito aceito: uma sessão antiga que tinha falhado passa a
+/// contar como tendo nota e é apagada depois do prazo de retenção, contado a partir de agora.
+fn mark_legacy_sessions(sessions: &Path) -> std::io::Result<()> {
+    let done = sessions.join(".migrado");
+    if done.exists() {
+        return Ok(());
+    }
+    // Instalação nova também ganha o `.migrado`: senão a primeira gravação que falhasse seria
+    // tomada por antiga na abertura seguinte.
+    std::fs::create_dir_all(sessions)?;
+    for dir in std::fs::read_dir(sessions)?.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+        if !dir.join(NOTE_MARKER).exists() {
+            std::fs::write(dir.join(NOTE_MARKER), "")?;
+        }
+    }
+    std::fs::write(done, "")
+}
+
+/// Apaga o áudio bruto das sessões cuja nota foi gerada há mais que o prazo de retenção.
+/// Sessão sem nota fica, porque o áudio é tudo o que resta dela. `skip` é a sessão ativa.
+fn purge_old_audio(sessions: &Path, days: u64, skip: Option<&Path>) {
     let Ok(entries) = std::fs::read_dir(sessions) else { return };
     let limit = Duration::from_secs(days * 86_400);
-    for entry in entries.flatten() {
-        let age = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| SystemTime::now().duration_since(t).ok());
+    for entry in entries.flatten().filter(|e| Some(e.path().as_path()) != skip) {
+        let age = std::fs::metadata(entry.path().join(NOTE_MARKER)).and_then(|m| m.modified()).ok().and_then(|t| SystemTime::now().duration_since(t).ok());
         if age.is_some_and(|a| a > limit) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
@@ -918,14 +1270,44 @@ fn purge_old_audio(sessions: &Path, days: u64) {
 }
 
 fn setup(app: &AppHandle) -> Result<()> {
-    let data = app.path().app_data_dir()?;
+    let mut data = app.path().app_data_dir()?;
     // COPILOT_CONFIG_FILE: só para testes, para não mexer na configuração de verdade.
-    let config_file = std::env::var("COPILOT_CONFIG_FILE").map(PathBuf::from).unwrap_or(app.path().app_config_dir()?.join("config.json"));
+    // Com variáveis de desenvolvimento o arquivo é outro: elas entram em `cfg`, e qualquer
+    // ajuste salvo as gravaria por cima da configuração do app instalado.
+    let dev = ["COPILOT_NOTES_DIR", "COPILOT_GLOSSARY"].iter().any(|v| std::env::var(v).is_ok());
+    let default_file = app.path().app_config_dir()?.join(if dev { "config.dev.json" } else { "config.json" });
+    let config_file = std::env::var("COPILOT_CONFIG_FILE").map(PathBuf::from).unwrap_or(default_file);
     let history_file = config_file.with_extension("history.json");
+    let models = std::env::var("COPILOT_MODELS_DIR").map(PathBuf::from).unwrap_or_else(|_| data.join("models"));
+    // Índice, sessões, backups e registro à parte dos do app instalado. Só os modelos são os
+    // mesmos, para não baixar 640 MB de novo.
+    if dev {
+        data = data.join("dev");
+    }
     std::fs::create_dir_all(&data)?;
+    let log_file = LOG.get_or_init(|| data.join("copilot.log"));
+    if std::fs::metadata(log_file).is_ok_and(|m| m.len() > 1_000_000) {
+        let _ = std::fs::write(log_file, "");
+    }
     std::fs::create_dir_all(config_file.parent().unwrap())?;
 
-    let mut cfg: Config = std::fs::read_to_string(&config_file).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let mut opening: Vec<String> = vec![]; // problemas da abertura, mostrados no status inicial
+    let loaded = match std::fs::read(&config_file) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(e) => Err(e.to_string()),
+    };
+    // Sem a configuração não se sabe o prazo de retenção escolhido: nada de apagar áudio.
+    let may_purge = loaded.is_ok();
+    let mut cfg = loaded.unwrap_or_else(|e| {
+        log(&format!("configuração ilegível em {}: {e}", config_file.display()));
+        let kept = config_file.with_file_name("config.invalid.json");
+        opening.push(match std::fs::copy(&config_file, &kept) {
+            Ok(_) => format!("A configuração estava ilegível e foi guardada em {}. Usando os padrões.", kept.display()),
+            Err(e) => format!("A configuração em {} está ilegível e não consegui guardar uma cópia ({e}). Usando os padrões.", config_file.display()),
+        });
+        Config::default()
+    });
     // Variáveis de ambiente só para desenvolvimento e teste.
     if let Ok(dir) = std::env::var("COPILOT_NOTES_DIR") {
         cfg.notes_dir = dir;
@@ -936,9 +1318,22 @@ fn setup(app: &AppHandle) -> Result<()> {
     if cfg.notes_dir.is_empty() {
         cfg.notes_dir = app.path().document_dir()?.join("Copilot").to_string_lossy().into_owned();
     }
-    let models = std::env::var("COPILOT_MODELS_DIR").map(PathBuf::from).unwrap_or_else(|_| data.join("models"));
-    let store = Store::open(Path::new(&cfg.notes_dir), &data.join("index.sqlite"))?;
-    purge_old_audio(&data.join("sessions"), cfg.audio_retention_days);
+    let store = match Store::open(Path::new(&cfg.notes_dir), &data.join("index.sqlite")) {
+        Ok(store) => store,
+        // Disco externo desligado, pasta sem permissão: o app abre mesmo assim. Índice à
+        // parte, para não esvaziar o da pasta de verdade.
+        Err(e) => {
+            let reserve = data.join("notas");
+            opening.push(format!("Não consegui abrir a pasta de notas {}: {e:#}. Usando {} até você corrigir em Ajustes.", cfg.notes_dir, reserve.display()));
+            Store::open(&reserve, &data.join("index-reserva.sqlite"))?
+        }
+    };
+    if let Err(e) = mark_legacy_sessions(&data.join("sessions")) {
+        log(&format!("não consegui marcar as sessões antigas: {e}"));
+    }
+    if may_purge {
+        purge_old_audio(&data.join("sessions"), cfg.audio_retention_days, None);
+    }
 
     let toggle = MenuItem::with_id(app, "toggle", "Gravar", true, None::<&str>)?;
     let suggest = MenuItem::with_id(app, "suggest", "Sugerir resposta", true, None::<&str>)?;
@@ -954,7 +1349,7 @@ fn setup(app: &AppHandle) -> Result<()> {
         "suggest" => act(app, "suggest"),
         "explain" => act(app, "explain"),
         "open" => show_window(app),
-        "quit" => app.exit(0),
+        "quit" => try_quit(app),
         _ => {}
     })
     .build(app)?;
@@ -971,7 +1366,9 @@ fn setup(app: &AppHandle) -> Result<()> {
         cfg: Mutex::new(cfg),
         store: Mutex::new(store),
         session: Mutex::new(None),
-        status: Mutex::new(Status { state: "idle", ..Default::default() }),
+        busy: AtomicBool::new(false),
+        recorded_secs: AtomicU64::new(0),
+        status: Mutex::new(Status { state: "idle", message: (!opening.is_empty()).then(|| opening.join(" ")), ..Default::default() }),
         sidecar,
         toggle,
     });
@@ -981,10 +1378,11 @@ fn setup(app: &AppHandle) -> Result<()> {
     }
     let hotkeys = app.state::<State>().cfg.lock().unwrap().clone();
     for problem in register_hotkeys(app, &hotkeys) {
-        eprintln!("{problem}");
+        log(&problem);
     }
 
     // Lembrete de prazos: ao abrir e depois a cada hora, no máximo um aviso por dia.
+    // A limpeza do áudio vai junto: o app pode passar semanas aberto na bandeja.
     let reminders = app.clone();
     std::thread::spawn(move || {
         let mut notified = String::new();
@@ -994,6 +1392,12 @@ fn setup(app: &AppHandle) -> Result<()> {
                 notified = today;
             }
             std::thread::sleep(Duration::from_secs(3600));
+            let st = reminders.state::<State>();
+            if may_purge && !st.busy.load(Relaxed) {
+                let days = st.cfg.lock().unwrap().audio_retention_days;
+                let active = st.session.lock().unwrap().as_ref().map(|s| s.dir.clone());
+                purge_old_audio(&st.data.join("sessions"), days, active.as_deref());
+            }
         }
     });
 
@@ -1127,7 +1531,8 @@ fn selftest(app: &AppHandle, secs: u64) {
         }
         Ok(())
     };
-    match run() {
+    let outcome = run();
+    match &outcome {
         Ok(()) => println!("SELFTEST ok"),
         Err(e) => println!("SELFTEST FALHOU: {e:#}"),
     }
@@ -1137,11 +1542,16 @@ fn selftest(app: &AppHandle, secs: u64) {
         println!("SELFTEST janela fechada");
         std::thread::sleep(Duration::from_secs(8));
     }
-    app.exit(0);
+    match outcome {
+        Ok(()) => app.exit(0),
+        Err(_) => app.exit(1),
+    }
 }
 
 pub fn run() {
     tauri::Builder::default()
+        // Primeiro plugin: abrir o app de novo mostra o que já está na bandeja e encerra este.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_window(app)))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| Ok(setup(app.handle())?))
@@ -1167,6 +1577,9 @@ pub fn run() {
             asks_pending,
             ask_reply,
             import_audio,
+            sessions_pending,
+            session_reprocess,
+            session_delete,
             selftest_ui
         ])
         .build(tauri::generate_context!())
@@ -1177,4 +1590,82 @@ pub fn run() {
             RunEvent::Exit => app.state::<State>().sidecar.kill(),
             _ => {}
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn purge_keeps_sessions_without_note() {
+        let root = std::env::temp_dir().join(format!("copilot-purge-{}", std::process::id()));
+        let (noted, pending) = (root.join("20261225-100000"), root.join("20261225-110000"));
+        for dir in [&noted, &pending] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("mic.wav"), "x").unwrap();
+        }
+        std::fs::write(noted.join(NOTE_MARKER), "Reuniões/x.md").unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+
+        purge_old_audio(&root, 1, None);
+        assert!(noted.exists(), "ainda dentro do prazo");
+        purge_old_audio(&root, 0, Some(&noted));
+        assert!(noted.exists() && pending.exists(), "a sessão ativa não pode ser apagada");
+        purge_old_audio(&root, 0, None);
+        assert!(!noted.exists(), "prazo vencido e nota pronta");
+        assert!(pending.exists(), "sem nota, o áudio é tudo o que resta");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_sessions_are_marked_once() {
+        let root = std::env::temp_dir().join(format!("copilot-legacy-{}", std::process::id()));
+        let (a, b, new) = (root.join("20261201-100000"), root.join("20261202-100000"), root.join("20261225-100000"));
+        for dir in [&a, &b] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        mark_legacy_sessions(&root).unwrap();
+        assert!(a.join(NOTE_MARKER).exists() && b.join(NOTE_MARKER).exists());
+
+        std::fs::create_dir_all(&new).unwrap();
+        mark_legacy_sessions(&root).unwrap();
+        assert!(!new.join(NOTE_MARKER).exists(), "sessão nova sem nota é pendente de verdade");
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // Instalação nova: a primeira gravação não é tomada por antiga.
+        mark_legacy_sessions(&root).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        mark_legacy_sessions(&root).unwrap();
+        assert!(!new.join(NOTE_MARKER).exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inherit_done_matches_text_or_sources() {
+        let item = |kind, text: &str, done, sources: &[u32]| Item { kind, text: text.into(), owner: None, due: None, done, sources: sources.to_vec() };
+        let inherits = |old: Item, new: Item| {
+            let mut new = [new];
+            inherit_done(&[old], &mut new);
+            new[0].done
+        };
+        let old = item(Kind::Task, "Enviar proposta", true, &[3, 4]);
+        assert!(inherits(old.clone(), item(Kind::Task, " enviar PROPOSTA ", false, &[9])), "mesmo texto");
+        assert!(inherits(old.clone(), item(Kind::Task, "Mandar a proposta", false, &[3, 4])), "mesmas falas");
+        assert!(!inherits(old.clone(), item(Kind::Pending, "Enviar proposta", false, &[3, 4])), "outro tipo");
+        assert!(!inherits(old, item(Kind::Task, "Marcar reunião", false, &[5])), "outro item");
+        assert!(!inherits(item(Kind::Task, "Enviar proposta", false, &[3]), item(Kind::Task, "Enviar proposta", false, &[3])), "antigo em aberto");
+        assert!(!inherits(item(Kind::Task, "a", true, &[]), item(Kind::Task, "b", false, &[])), "listas vazias não são a mesma origem");
+    }
+
+    #[test]
+    fn session_names() {
+        let started = session_started("20261225-143000-importado").unwrap();
+        assert_eq!(started.format("%Y-%m-%d %H:%M").to_string(), "2026-12-25 14:30");
+        assert!(session_started("20261225-143000").is_some());
+        assert!(session_started("x").is_none());
+        assert!(valid_session_name("20261225-143000-importado"));
+        for bad in ["../x", "a/b", "a\\b", "", ".", "..", "C:"] {
+            assert!(!valid_session_name(bad), "aceitou {bad:?}");
+        }
+    }
 }

@@ -1,8 +1,11 @@
 // Sidecar do agente: JSON Lines em stdin/stdout com o núcleo Rust.
 //
-//   Rust → sidecar:  hello · extract · chat.send · chat.interrupt · shutdown
-//   sidecar → Rust:  store.search · store.read · store.items   (ferramentas do agente)
-//   notificações:    chat.delta
+//   Rust → sidecar:  hello · extract · chat.send · chat.refresh · chat.interrupt · live.warm · live.suggest
+//                    live.explain · live.followup · live.stop · screen.describe · shutdown
+//   sidecar → Rust:  store.search · store.read · store.items   (memória das reuniões)
+//                    config.get · config.propose · config.undo · secret.request · capture.test
+//                    connectors.list · confirm
+//   notificações:    chat.delta · live.delta   (sidecar → Rust, sem resposta)
 //
 // stdout é só protocolo; diagnóstico vai para stderr. EOF no stdin encerra o processo.
 import { createSdkMcpServer, query, tool, type CanUseTool, type McpServerConfig, type Options, type Query, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
@@ -11,6 +14,7 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
 import { z } from "zod";
+import { confirmDetail, connectorNameProblem, isReadOnlyTool, olderThan } from "./rules";
 
 const PROTOCOL = 1;
 const DEFAULT_MODEL = "claude-opus-5-6";
@@ -86,6 +90,24 @@ function claudePath(): string | undefined {
   const found = Bun.which("claude") ?? [join(homedir(), ".local", "bin", exe), join(homedir(), ".claude", "local", exe)].find(existsSync);
   if (!found) throw new Error("Claude CLI não encontrado. Instale o Claude Code e faça login com `claude` antes de usar o copiloto.");
   return found;
+}
+
+/// O SDK 0.3.358 entrega conectores externos só a partir desta versão (`mcpServersDelivery` no
+/// sdk.d.ts); com um CLI mais antigo, a conversa inteira falha ao iniciar.
+const MIN_CLI_FOR_CONNECTORS = "2.1.326";
+let cliVersion: string | null | undefined;
+/// Versão do `claude` instalado ("" se não deu para ler); null em desenvolvimento, que usa o binário do SDK.
+// ponytail: lida uma vez por execução; atualizar o CLI pede reabrir o app.
+function installedCliVersion(): string | null {
+  if (cliVersion !== undefined) return cliVersion;
+  const path = claudePath();
+  if (!path) return (cliVersion = null);
+  try {
+    const run = Bun.spawnSync([path, "--version"], { env: cleanEnv(), stdin: "ignore", stderr: "ignore", timeout: 10_000 });
+    return (cliVersion = run.success ? run.stdout.toString().trim() : "");
+  } catch {
+    return (cliVersion = "");
+  }
 }
 
 const base = (model?: string): Options => ({
@@ -189,16 +211,17 @@ const memory = createSdkMcpServer({
     ),
     tool(
       "list_items",
-      "Lista tarefas (minhas), pendências (de terceiros), decisões e dúvidas, com filtro por tipo, responsável e prazo. Use para perguntas sobre prazos e entregas.",
+      "Lista tarefas (minhas), pendências (de terceiros), decisões e dúvidas, com filtro por tipo, responsável e prazo. Use para perguntas sobre prazos e entregas. Devolve no máximo `limit` itens (padrão 100); para ver mais, filtre por prazo ou tipo.",
       {
         kind: z.enum(["task", "pending", "decision", "question"]).optional(),
         owner: z.string().optional().describe("trecho do nome do responsável"),
         due_from: z.string().optional().describe("AAAA-MM-DD"),
         due_to: z.string().optional().describe("AAAA-MM-DD"),
         include_done: z.boolean().optional(),
+        limit: z.number().int().min(1).max(200).optional(),
       },
       async (a) => {
-        const rows: Json[] = await callRust("store.items", a);
+        const rows: Json[] = await callRust("store.items", { ...a, limit: a.limit ?? 100 });
         return asText(rows.map((r) => ({ ...r, cite: cite(r.path, r.sources?.length ? `s${r.sources[0]}` : "") })));
       },
     ),
@@ -223,6 +246,7 @@ O usuário configura o app conversando com você; ele não edita arquivos.
 
 CONECTORES (servidores MCP)
 - Para ligar um sistema (Azure DevOps, Gmail, agenda, Slack...), veja primeiro list_claude_code_connectors: se o servidor já existe no Claude Code desta máquina, proponha um conector com kind "claude-code" e o mesmo name. Para Gmail, Agenda e Drive da conta Claude, proponha claude_connectors: true.
+- Ligar ou desligar claude_connectors reinicia a conversa depois desta resposta, e o histórico se perde. Avise o usuário disso antes de propor.
 - Se não existir, peça ao usuário o comando ou a URL do servidor MCP que ele quer usar; não invente pacotes nem endereços. Proponha o conector (kind "stdio" com command e args, ou "http" com url) acrescentando-o à lista connectors atual. Tokens entram por request_secret e são referenciados pelo nome em env ou headers.
 - Depois de qualquer mudança em conectores, chame connector_status e diga ao usuário o resultado de cada um: conectado e quantas ferramentas, ou o erro.
 - Ferramentas de conector que alteram algo fora do app (criar item, enviar mensagem, editar arquivo) passam por uma confirmação do usuário feita pelo app. Antes de chamar uma, diga em uma frase o que vai fazer. Se ele recusar, não insista nem tente outro caminho.
@@ -249,23 +273,52 @@ class Session {
   private closed = false;
   private turn?: { resolve: (v: Json) => void; reject: (e: Error) => void; started: number; first?: number; text: string };
   readonly q: Query;
+  private dead = false;
+  /// Resolve ao fechar: solta os turnos que esperavam a vez, para serem recusados na hora.
+  private release = () => {};
+  private released = new Promise<void>((r) => (this.release = r));
+  /// Modelo em uso e se os conectores da conta Claude entraram na abertura (só o chat preenche).
+  model?: string;
+  claude = false;
 
-  constructor(private onDelta: (text: string) => void, open: (input: AsyncIterable<SDKUserMessage>) => Query) {
+  /// `onEnd`: quem guarda a sessão tira a própria referência, para ninguém reutilizar uma conversa morta.
+  constructor(private onDelta: (text: string) => void, open: (input: AsyncIterable<SDKUserMessage>) => Query, private onEnd: () => void = () => {}) {
     this.q = open(this.input());
-    this.pump().catch((e) => this.turn?.reject(e instanceof Error ? e : new Error(String(e))));
+    this.pump().then(
+      () => this.end(new Error("a conversa com o agente terminou")),
+      (e) => this.end(e instanceof Error ? e : new Error(String(e))),
+    );
   }
 
   private async *input(): AsyncGenerator<SDKUserMessage> {
-    while (!this.closed) {
-      while (this.inbox.length) yield this.inbox.shift()!;
+    for (;;) {
+      while (this.inbox.length) yield this.inbox.shift()!; // o turno já aceito sai mesmo se a conversa fechou
+      if (this.closed) return;
       await new Promise<void>((r) => (this.wake = r));
     }
   }
 
-  /// Encerra a fila de entrada; o processo do agente termina sozinho.
+  /// O processo do agente terminou: só aqui a conversa morre, e só falha o turno que ficou sem resposta.
+  private end(e: Error) {
+    if (this.dead) return;
+    this.dead = true;
+    this.close();
+    this.turn?.reject(e);
+    this.turn = undefined;
+  }
+
+  /// Não aceita mais turnos. O turno em curso termina e o processo do agente sai sozinho.
   close() {
+    if (this.closed) return;
     this.closed = true;
     this.wake();
+    this.release();
+    this.onEnd();
+  }
+
+  /// Fechada (pelo app ou porque o processo terminou): quem for mandar um turno abre outra.
+  get ended() {
+    return this.closed;
   }
 
   private async pump() {
@@ -288,12 +341,16 @@ class Session {
 
   /// Envia um turno. Pedidos feitos enquanto outro responde esperam a vez.
   send(content: string | Content): Promise<Json> {
-    const turn = this.queue.catch(() => {}).then(() => this.start(content));
+    if (this.closed) return this.refuse();
+    const turn = Promise.race([this.queue.catch(() => {}), this.released]).then(() => this.start(content));
     this.queue = turn;
     return turn;
   }
 
+  private refuse = () => Promise.reject<Json>(new Error("a conversa com o agente foi encerrada; envie de novo"));
+
   private start(content: string | Content): Promise<Json> {
+    if (this.closed) return this.refuse(); // fechou enquanto este turno esperava a vez
     return new Promise((resolve, reject) => {
       this.turn = { resolve, reject, started: performance.now(), text: "" };
       const blocks: Content = typeof content === "string" ? [{ type: "text", text: content }] : content;
@@ -319,9 +376,15 @@ function claudeCodeServers(): Record<string, McpServerConfig> {
 async function externalServers() {
   const cfg = await callRust("connectors.list", {});
   const installed = claudeCodeServers();
-  const servers: Record<string, McpServerConfig> = {};
+  let servers: Record<string, McpServerConfig> = {};
   const problems: string[] = [];
   for (const c of cfg.connectors as Json[]) {
+    // Um conector chamado `app` ou `memoria` tomaria o lugar do servidor interno, liberado por nome.
+    const invalid = connectorNameProblem(c.name);
+    if (invalid) {
+      problems.push(`${c.name}: ${invalid}`);
+      continue;
+    }
     if (c.missing_secrets?.length) problems.push(`${c.name}: falta o segredo ${c.missing_secrets.join(", ")}`);
     if (c.kind === "claude-code") {
       if (installed[c.name]) servers[c.name] = installed[c.name]!;
@@ -329,6 +392,11 @@ async function externalServers() {
     } else if (c.kind === "http") servers[c.name] = { type: "http", url: c.url, headers: c.headers };
     else if (c.kind === "stdio") servers[c.name] = { type: "stdio", command: c.command, args: c.args, env: { ...cleanEnv(), ...c.env } };
     else problems.push(`${c.name}: tipo de conector desconhecido (${c.kind})`);
+  }
+  const version = Object.keys(servers).length ? installedCliVersion() : null;
+  if (version !== null && olderThan(version, MIN_CLI_FOR_CONNECTORS)) {
+    servers = {}; // o chat segue sem conectores, e connector_status diz o motivo
+    problems.push(`O Claude Code instalado (${version || "versão desconhecida"}) é antigo demais para conectores: precisa da ${MIN_CLI_FOR_CONNECTORS} ou mais nova. Atualize com \`claude update\` e reabra o app.`);
   }
   return { servers, problems, claude: Boolean(cfg.claude_connectors) };
 }
@@ -374,19 +442,16 @@ const APP_TOOLS = ["get_config", "propose_config_change", "undo_config_change", 
 
 /// Ferramentas de conector cujo nome indica só leitura passam direto; o resto pede
 /// a confirmação do usuário pelo app. Na dúvida, pergunta.
-const READS = /(^|_)(get|list|search|read|query|describe|fetch|find|show|status|view)(_|$)/i;
-const WRITES = /(write|create|update|delete|remove|send|add|post|put|set|reply|forward|trash|share|upload|comment|label|kill|run|compile|merge|approve|draft)/i;
 const confirmExternal: CanUseTool = async (toolName, input) => {
-  const name = toolName.split("__").slice(2).join("__");
-  if (toolName.startsWith("mcp__") && READS.test(name) && !WRITES.test(name)) return { behavior: "allow", updatedInput: input };
-  const { allowed } = await callRust("confirm", { tool: toolName, detail: JSON.stringify(input, null, 1).slice(0, 1500) });
+  if (isReadOnlyTool(toolName)) return { behavior: "allow", updatedInput: input };
+  const { allowed } = await callRust("confirm", { tool: toolName, detail: confirmDetail(input) });
   return allowed ? { behavior: "allow", updatedInput: input } : { behavior: "deny", message: "O usuário não autorizou esta ação." };
 };
 
 const chats = new Map<string, Session>();
 async function openChat(thread: string, model: string | undefined, today: string) {
   const { servers, claude } = await externalServers();
-  return new Session(
+  const session: Session = new Session(
     (text) => notify("chat.delta", { thread, text }),
     (input) =>
       query({
@@ -401,7 +466,13 @@ async function openChat(thread: string, model: string | undefined, today: string
           includePartialMessages: true,
         },
       }),
+    () => {
+      if (chats.get(thread) === session) chats.delete(thread);
+    },
   );
+  session.model = model;
+  session.claude = claude;
+  return session;
 }
 
 // ---------- ações ao vivo (durante a reunião) ----------
@@ -433,10 +504,14 @@ function liveSession(model?: string): Session {
   if (!live || live.model !== model || live.turns >= LIVE_TURNS) {
     live?.session.close();
     const state = { model, turns: 0, muted: false } as NonNullable<typeof live>;
-    state.session = new Session(
+    const session: Session = new Session(
       (text) => state.muted || notify("live.delta", { text }),
       (input) => query({ prompt: input, options: liveOptions(model) }),
+      () => {
+        if (live?.session === session) live = null;
+      },
     );
+    state.session = session;
     live = state;
   }
   live.turns++;
@@ -478,7 +553,10 @@ async function describeScreen(p: Json) {
   if (!watcher || watcher.turns >= SCREEN_TURNS) {
     watcher?.session.close();
     const options = { ...base(p.model || "claude-haiku-5-5"), systemPrompt: SCREEN_SYSTEM, effort: "low" as const };
-    watcher = { session: new Session(() => {}, (input) => query({ prompt: input, options })), turns: 0 };
+    const session: Session = new Session(() => {}, (input) => query({ prompt: input, options }), () => {
+      if (watcher?.session === session) watcher = null;
+    });
+    watcher = { session, turns: 0 };
   }
   watcher.turns++;
   const reply = await watcher.session.send([await imageBlock(p.image), { type: "text", text: "Tela atual." }]);
@@ -502,21 +580,38 @@ const handlers: Record<string, (p: Json) => Promise<any> | any> = {
     const text = p.kind === "briefing" ? BRIEFING : p.kind === "onboarding" ? ONBOARDING : p.text;
     if (typeof p.thread !== "string" || typeof text !== "string" || !text.trim()) throw new Error("chat.send exige thread e text");
     let chat = chats.get(p.thread);
-    if (!chat) chats.set(p.thread, (chat = await openChat(p.thread, p.model, p.today ?? new Date().toISOString().slice(0, 10))));
+    if (!chat || chat.ended) chats.set(p.thread, (chat = await openChat(p.thread, p.model, p.today ?? new Date().toISOString().slice(0, 10))));
+    if (p.model && p.model !== chat.model) {
+      await chat.q.setModel(p.model);
+      chat.model = p.model;
+    }
     return chat.send(text);
   },
   /// A configuração mudou: troca os conectores na conversa aberta, sem perder o histórico.
+  /// Os conectores da conta Claude só entram na abertura: mudar essa opção reinicia a conversa.
   "chat.refresh": async () => {
-    const { servers } = await externalServers();
-    // A lista substitui a anterior por inteiro: as ferramentas do próprio app vão junto.
-    for (const chat of chats.values()) await chat.q.setMcpServers({ memoria: memory, app: appTools, ...servers });
+    const { servers, claude } = await externalServers();
+    let restarted = false;
+    for (const chat of [...chats.values()]) {
+      if (chat.claude !== claude) {
+        chat.close();
+        restarted = true;
+        continue;
+      }
+      // A lista substitui a anterior por inteiro: as ferramentas do próprio app vão junto.
+      const { errors } = await chat.q.setMcpServers({ memoria: memory, app: appTools, ...servers });
+      for (const [name, error] of Object.entries(errors ?? {})) console.error(`conector ${name} falhou na recarga: ${error}`);
+    }
+    return { restarted };
   },
   "live.warm": (p) => wake(p.model),
   "live.suggest": (p) => liveSession(p.model).send(suggest(p)),
   "live.explain": async (p) => liveSession(p.model).send(await explain(p)),
   "live.followup": (p) => {
-    if (!live) throw new Error("não há ação ao vivo para continuar");
-    return liveSession(live.model).send(String(p.text));
+    // Sem passar por liveSession: trocar de sessão aqui perderia a ação que está sendo continuada.
+    if (!live || live.session.ended) throw new Error("não há ação ao vivo para continuar");
+    live.turns++;
+    return live.session.send(String(p.text));
   },
   "live.stop": () => {
     live?.session.close();
