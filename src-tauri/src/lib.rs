@@ -656,8 +656,11 @@ fn process(app: &AppHandle, rec: Recording) -> Result<(String, Option<String>)> 
 fn replace(st: &State, old: &str, note: &Note) -> Result<String> {
     let store = st.store.lock().unwrap();
     let new = store.save(note)?;
-    if new != old {
-        std::fs::remove_file(store.dir().join(old))?;
+    // Compara arquivos, não textos: onde maiúscula não diferencia (Windows, macOS), trocar só
+    // a caixa do título grava no mesmo arquivo, e apagar o "antigo" apagaria a nota nova.
+    let stale = store.dir().join(old);
+    if stale.canonicalize()? != store.dir().join(&new).canonicalize()? {
+        std::fs::remove_file(stale)?;
         store.sync()?;
     }
     Ok(new)
