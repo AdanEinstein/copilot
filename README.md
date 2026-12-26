@@ -39,7 +39,7 @@ $env:COPILOT_NOTES_DIR = "$PWD\dev-vault"; $env:COPILOT_CONFIG_FILE = "$PWD\dev-
 ui\node_modules\.bin\tauri dev
 ```
 
-Sem `COPILOT_CONFIG_FILE`, o app em desenvolvimento usa a mesma configuração do app instalado.
+Com `COPILOT_NOTES_DIR` definida, o app usa configuração (`config.dev.json` ou o arquivo de `COPILOT_CONFIG_FILE`) e pasta de dados (`…/dev`) próprias, e compartilha com o app instalado só os modelos de transcrição.
 
 Sem `COPILOT_NOTES_DIR`, as notas vão para `Documentos/Copilot` (mude em **Ajustes**). O modelo de transcrição (~640 MB) é baixado no primeiro uso.
 

@@ -1251,7 +1251,7 @@ fn purge_old_audio(sessions: &Path, days: u64, skip: Option<&Path>) {
 }
 
 fn setup(app: &AppHandle) -> Result<()> {
-    let data = app.path().app_data_dir()?;
+    let mut data = app.path().app_data_dir()?;
     // COPILOT_CONFIG_FILE: só para testes, para não mexer na configuração de verdade.
     // Com variáveis de desenvolvimento o arquivo é outro: elas entram em `cfg`, e qualquer
     // ajuste salvo as gravaria por cima da configuração do app instalado.
@@ -1259,6 +1259,12 @@ fn setup(app: &AppHandle) -> Result<()> {
     let default_file = app.path().app_config_dir()?.join(if dev { "config.dev.json" } else { "config.json" });
     let config_file = std::env::var("COPILOT_CONFIG_FILE").map(PathBuf::from).unwrap_or(default_file);
     let history_file = config_file.with_extension("history.json");
+    let models = std::env::var("COPILOT_MODELS_DIR").map(PathBuf::from).unwrap_or_else(|_| data.join("models"));
+    // Índice, sessões, backups e registro à parte dos do app instalado. Só os modelos são os
+    // mesmos, para não baixar 640 MB de novo.
+    if dev {
+        data = data.join("dev");
+    }
     std::fs::create_dir_all(&data)?;
     let log_file = LOG.get_or_init(|| data.join("copilot.log"));
     if std::fs::metadata(log_file).is_ok_and(|m| m.len() > 1_000_000) {
@@ -1293,7 +1299,6 @@ fn setup(app: &AppHandle) -> Result<()> {
     if cfg.notes_dir.is_empty() {
         cfg.notes_dir = app.path().document_dir()?.join("Copilot").to_string_lossy().into_owned();
     }
-    let models = std::env::var("COPILOT_MODELS_DIR").map(PathBuf::from).unwrap_or_else(|_| data.join("models"));
     let store = match Store::open(Path::new(&cfg.notes_dir), &data.join("index.sqlite")) {
         Ok(store) => store,
         // Disco externo desligado, pasta sem permissão: o app abre mesmo assim. Índice à
