@@ -116,6 +116,16 @@
     await refresh();
   }
 
+  // A confirmação de descarte não sobrevive à gravação nem fica armada esquecida.
+  $effect(() => {
+    if (!recording) discarding = false;
+  });
+  $effect(() => {
+    if (!discarding) return;
+    const timer = setTimeout(() => (discarding = false), 5000);
+    return () => clearTimeout(timer);
+  });
+
   onMount(() => {
     const off = [
       listen<Status>("status", async (e) => {
@@ -167,14 +177,15 @@
     <button onclick={() => run("record_pause", { paused: status.state !== "paused" })}>{status.state === "paused" ? "Retomar" : "Pausar"}</button>
     <button class="primary" onclick={() => run("record_stop")}>Parar e gerar nota</button>
     {#if discarding}
-      <!-- Confirmação em dois cliques, sem depender de diálogo nativo da webview. -->
+      <!-- Confirmação em dois cliques, sem depender de diálogo nativo da webview.
+           "Manter" ocupa o lugar de "Descartar": um duplo clique não apaga nada. -->
+      <button class="keep" onclick={() => (discarding = false)}>Manter</button>
       <button
         class="danger"
         onclick={() => {
           discarding = false;
           run("record_discard");
         }}>Apagar o áudio</button>
-      <button onclick={() => (discarding = false)}>Manter</button>
     {:else}
       <button class="danger" onclick={() => (discarding = true)}>Descartar</button>
     {/if}

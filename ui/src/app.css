@@ -72,6 +72,11 @@ button.danger {
   color: var(--rec);
 }
 
+/* Cobre toda a largura do botão que substitui ("Descartar", "Apagar"). */
+button.keep {
+  min-width: 100px;
+}
+
 button.record {
   padding: 7px 16px;
   border-color: var(--rec);
