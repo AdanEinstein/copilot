@@ -335,7 +335,14 @@ impl Store {
         let mut changed = 0;
         for (path, mtime) in on_disk.iter().filter(|(p, m)| indexed.get(*p) != Some(m)) {
             self.forget(path)?;
-            let Some(note) = Note::parse(&std::fs::read_to_string(self.dir.join(path))?) else { continue };
+            let md = match std::fs::read_to_string(self.dir.join(path)) {
+                Ok(md) => md,
+                Err(e) => {
+                    eprintln!("notas: pulando {path}: {e}");
+                    continue;
+                }
+            };
+            let Some(note) = Note::parse(&md) else { continue };
             self.db.execute("INSERT INTO notes VALUES (?1, ?2, ?3, ?4, ?5)", params![path, mtime, note.title, note.date, note.start])?;
             let mut block = self.db.prepare("INSERT INTO blocks VALUES (?1, ?2, ?3, ?4)")?;
             block.execute(params![path, "", "summary", note.summary])?;
@@ -474,14 +481,32 @@ impl Store {
 }
 
 fn walk(root: &Path, dir: &Path, out: &mut HashMap<String, i64>) -> Result<()> {
+    // Só o `read_dir` propaga: na raiz vira erro, numa subpasta quem chamou registra e segue.
     for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                eprintln!("notas: pulando entrada de {}: {e}", dir.display());
+                continue;
+            }
+        };
         let path = entry.path();
         if path.is_dir() {
-            walk(root, &path, out)?;
+            // Pastas ocultas (.obsidian, .trash, .git) não têm notas.
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if let Err(e) = walk(root, &path, out) {
+                eprintln!("notas: pulando pasta {}: {e}", path.display());
+            }
         } else if path.extension().is_some_and(|e| e == "md") {
-            let mtime = entry.metadata()?.modified()?.duration_since(UNIX_EPOCH)?.as_millis() as i64;
-            out.insert(path.strip_prefix(root)?.to_string_lossy().replace('\\', "/"), mtime);
+            let modified = entry.metadata().and_then(|m| m.modified()).map_err(anyhow::Error::from);
+            match modified.and_then(|t| Ok(t.duration_since(UNIX_EPOCH)?)) {
+                Ok(t) => {
+                    out.insert(path.strip_prefix(root)?.to_string_lossy().replace('\\', "/"), t.as_millis() as i64);
+                }
+                Err(e) => eprintln!("notas: pulando {}: {e}", path.display()),
+            }
         }
     }
     Ok(())
