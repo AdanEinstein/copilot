@@ -105,7 +105,8 @@ impl Default for Config {
     }
 }
 
-/// `state`: idle | recording | paused | transcribing | extracting | error
+/// `state`: idle | recording | paused | transcribing | extracting | discarding | error
+/// Só apresentação: quem impede trabalho simultâneo é `State::session` e `State::busy`.
 #[derive(Clone, Default, Serialize)]
 struct Status {
     state: &'static str,
@@ -165,7 +166,12 @@ pub(crate) struct State {
     store: Mutex<Store>,
     asks: Mutex<HashMap<u64, Ask>>,
     next_ask: AtomicU64,
+    /// Não trave na thread principal: quem segura isto pode estar esperando por ela
+    /// (bandeja, atalhos).
     session: Mutex<Option<Session>>,
+    /// Pipeline, importação ou descarte em curso. Tome com `swap(true)` segurando
+    /// `session` e solte em todo caminho de saída (veja `conclude`).
+    busy: AtomicBool,
     status: Mutex<Status>,
     sidecar: Arc<Sidecar>,
     toggle: MenuItem<Wry>,
@@ -191,6 +197,34 @@ fn set_status(app: &AppHandle, state: &'static str, message: Option<String>, not
     let _ = app.emit("status", status);
 }
 
+/// Mostra um aviso sem trocar o estado: quem avisa não sabe se a gravação já mudou de fase.
+fn notice(app: &AppHandle, message: String) {
+    let st = app.state::<State>();
+    let status = {
+        let mut status = st.status.lock().unwrap();
+        (status.message, status.note) = (Some(message), None);
+        status.clone()
+    };
+    let _ = app.emit("status", status);
+}
+
+/// Solta `busy` e mostra o estado final. Segura `session` para uma gravação que comece
+/// neste instante não ter o "recording" dela coberto por este status.
+fn conclude(app: &AppHandle, state: &'static str, message: Option<String>, note: Option<String>) {
+    let st = app.state::<State>();
+    let _session = st.session.lock().unwrap();
+    st.busy.store(false, Relaxed);
+    set_status(app, state, message, note);
+}
+
+/// Fim de um pipeline: nota pronta (com ou sem aviso) ou erro.
+fn conclude_note(app: &AppHandle, outcome: Result<(String, Option<String>)>) {
+    match outcome {
+        Ok((path, warning)) => conclude(app, "idle", warning, Some(path)),
+        Err(e) => conclude(app, "error", Some(format!("{e:#}")), None),
+    }
+}
+
 // ---------- gravação ----------
 
 fn start(app: &AppHandle) -> Result<()> {
@@ -199,7 +233,7 @@ fn start(app: &AppHandle) -> Result<()> {
     if session.is_some() {
         bail!("já existe uma gravação em andamento");
     }
-    if matches!(st.status.lock().unwrap().state, "transcribing" | "extracting") {
+    if st.busy.load(Relaxed) {
         bail!("aguarde a nota da reunião anterior ficar pronta");
     }
     let started = Local::now();
@@ -265,12 +299,13 @@ fn start(app: &AppHandle) -> Result<()> {
         std::thread::spawn(move || watch_screen(&app, &dir, began, interval, &model, &stopped, &paused, &screens));
     }
     *session = Some(Session { capture, dir, started, writer, live, actions: Arc::default(), screens, began, heard, paused, stopped });
+    // Ainda com `session`: um "parar" logo em seguida não pode ter o status dele coberto por este.
+    set_status(app, "recording", None, None);
     drop(session);
     if has_live {
         show_panel(app);
         register_hotkeys(app, &cfg); // liga os atalhos das ações ao vivo
     }
-    set_status(app, "recording", None, None);
     Ok(())
 }
 
@@ -298,7 +333,9 @@ fn watch_screen(app: &AppHandle, dir: &Path, began: Instant, interval: u64, mode
                 Ok(print) => print,
                 Err(e) => {
                     // Sem insistir: cada tentativa negada pode abrir outro pedido de permissão.
-                    set_status(app, "recording", Some(format!("Contexto de tela desligado nesta reunião: {e:#}")), None);
+                    if !stopped.load(Relaxed) {
+                        notice(app, format!("Contexto de tela desligado nesta reunião: {e:#}"));
+                    }
                     return;
                 }
             };
@@ -337,7 +374,9 @@ fn finish(app: &AppHandle) -> Result<Recording> {
     if let Some(panel) = app.get_webview_window("panel") {
         let _ = panel.close();
     }
-    register_hotkeys(app, &st.cfg.lock().unwrap().clone()); // desliga os das ações ao vivo
+    // Clone antes: `register_hotkeys` trava `session`, e `start` trava `session` e depois `cfg`.
+    let cfg = st.cfg.lock().unwrap().clone();
+    register_hotkeys(app, &cfg); // desliga os das ações ao vivo
     st.sidecar.keep_alive.store(false, Relaxed);
     if st.sidecar.running() {
         let _ = st.sidecar.call("live.stop", json!({}));
@@ -358,8 +397,15 @@ fn finish(app: &AppHandle) -> Result<Recording> {
 }
 
 fn stop(app: &AppHandle) -> Result<()> {
-    if app.state::<State>().session.lock().unwrap().is_none() {
-        bail!("nenhuma gravação em andamento");
+    let st = app.state::<State>();
+    {
+        let session = st.session.lock().unwrap();
+        if session.is_none() {
+            bail!("nenhuma gravação em andamento");
+        }
+        if st.busy.swap(true, Relaxed) {
+            bail!("a gravação já está sendo finalizada");
+        }
     }
     set_status(app, "transcribing", None, None);
     let app = app.clone();
@@ -368,10 +414,7 @@ fn stop(app: &AppHandle) -> Result<()> {
             let dir = rec.dir.clone();
             process(&app, rec).map_err(|e| e.context(format!("o áudio ficou em {}", dir.display())))
         });
-        match outcome {
-            Ok((path, warning)) => set_status(&app, "idle", warning, Some(path)),
-            Err(e) => set_status(&app, "error", Some(format!("{e:#}")), None),
-        }
+        conclude_note(&app, outcome);
     });
     Ok(())
 }
@@ -383,23 +426,34 @@ fn record_start(app: AppHandle) -> Cmd<()> {
 
 #[tauri::command(async)]
 fn record_pause(app: AppHandle, paused: bool) -> Cmd<()> {
-    match app.state::<State>().session.lock().unwrap().as_ref() {
-        Some(s) => {
-            s.capture.set_paused(paused);
-            s.paused.store(paused, Relaxed);
-        }
-        None => return Err("nenhuma gravação em andamento".into()),
+    let st = app.state::<State>();
+    let session = st.session.lock().unwrap();
+    let Some(s) = session.as_ref() else { return Err("nenhuma gravação em andamento".into()) };
+    if st.busy.load(Relaxed) {
+        return Err("a gravação já está sendo finalizada".into());
     }
+    s.capture.set_paused(paused);
+    s.paused.store(paused, Relaxed);
     set_status(&app, if paused { "paused" } else { "recording" }, None, None);
     Ok(())
 }
 
 #[tauri::command(async)]
 fn record_discard(app: AppHandle) -> Cmd<()> {
-    let dir = finish(&app).map_err(text)?.dir;
-    std::fs::remove_dir_all(&dir).map_err(|e| format!("apagando {}: {e}", dir.display()))?;
-    set_status(&app, "idle", Some("Gravação descartada.".into()), None);
-    Ok(())
+    let st = app.state::<State>();
+    let dir = {
+        let session = st.session.lock().unwrap();
+        let Some(s) = session.as_ref() else { return Err("nenhuma gravação em andamento".into()) };
+        if st.busy.swap(true, Relaxed) {
+            return Err("a gravação já está sendo finalizada".into());
+        }
+        s.dir.clone()
+    };
+    set_status(&app, "discarding", None, None);
+    let _ = finish(&app); // falha do gravador não importa: o áudio vai embora de qualquer jeito
+    let removed = std::fs::remove_dir_all(&dir).map_err(|e| format!("apagando {}: {e}", dir.display()));
+    conclude(&app, "idle", removed.is_ok().then(|| "Gravação descartada.".into()), None);
+    removed
 }
 
 #[tauri::command(async)]
@@ -538,32 +592,42 @@ fn extract(app: &AppHandle, cfg: &Config, note: &mut Note) -> Result<()> {
 #[tauri::command(async)]
 fn import_audio(app: AppHandle, path: String) -> Cmd<()> {
     let st = app.state::<State>();
-    if st.session.lock().unwrap().is_some() || matches!(st.status.lock().unwrap().state, "transcribing" | "extracting") {
-        return Err("termine a gravação ou a nota em andamento antes de importar".into());
+    {
+        let session = st.session.lock().unwrap();
+        if session.is_some() || st.busy.swap(true, Relaxed) {
+            return Err("termine a gravação ou a nota em andamento antes de importar".into());
+        }
     }
+    set_status(&app, "transcribing", Some("Convertendo o arquivo…".into()), None);
     let started = Local::now();
     let dir = st.data.join("sessions").join(format!("{}-importado", started.format("%Y%m%d-%H%M%S")));
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    // ponytail: o ffmpeg do sistema faz a conversão; sem ele, só o que já gravamos aqui.
-    let converted = std::process::Command::new("ffmpeg")
-        .args(["-loglevel", "error", "-y", "-i", &path, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
-        .arg(dir.join(Track::System.file()))
-        .status();
-    match converted {
-        Ok(status) if status.success() => {}
-        Ok(_) => return Err(format!("o ffmpeg não conseguiu ler {path}")),
-        Err(_) => return Err("para importar gravações é preciso ter o ffmpeg instalado".into()),
+    if let Err(e) = convert(&path, &dir) {
+        // O original continua com o usuário: a pasta pela metade não serve para nada.
+        let _ = std::fs::remove_dir_all(&dir);
+        conclude(&app, "idle", None, None);
+        return Err(text(e));
     }
-    set_status(&app, "transcribing", None, None);
     let app = app.clone();
     std::thread::spawn(move || {
         let rec = Recording { dir, started, segments: None, actions: vec![], screens: vec![] };
-        match process(&app, rec) {
-            Ok((path, warning)) => set_status(&app, "idle", warning, Some(path)),
-            Err(e) => set_status(&app, "error", Some(format!("{e:#}")), None),
-        }
+        conclude_note(&app, process(&app, rec));
     });
     Ok(())
+}
+
+/// Converte `path` para o WAV da trilha do sistema em `dir`.
+fn convert(path: &str, dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    // ponytail: o ffmpeg do sistema faz a conversão; sem ele, só o que já gravamos aqui.
+    let converted = std::process::Command::new("ffmpeg")
+        .args(["-loglevel", "error", "-y", "-i", path, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
+        .arg(dir.join(Track::System.file()))
+        .status();
+    match converted {
+        Ok(status) if status.success() => Ok(()),
+        Ok(_) => bail!("o ffmpeg não conseguiu ler {path}"),
+        Err(_) => bail!("para importar gravações é preciso ter o ffmpeg instalado"),
+    }
 }
 
 // ---------- notas ----------
@@ -872,7 +936,7 @@ fn act(app: &AppHandle, what: &'static str) {
         };
         // Erro de ação ao vivo já foi para o painel; o de gravação vai para o status.
         if let (Some(e), "record") = (failed, what) {
-            set_status(&app, "error", Some(e), None);
+            notice(&app, e);
         }
     });
 }
@@ -971,6 +1035,7 @@ fn setup(app: &AppHandle) -> Result<()> {
         cfg: Mutex::new(cfg),
         store: Mutex::new(store),
         session: Mutex::new(None),
+        busy: AtomicBool::new(false),
         status: Mutex::new(Status { state: "idle", ..Default::default() }),
         sidecar,
         toggle,
