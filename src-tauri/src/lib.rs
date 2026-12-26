@@ -349,7 +349,8 @@ fn start(app: &AppHandle) -> Result<()> {
     }
     let has_live = live.is_some();
     let (screens, paused, stopped) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-    let (watched, errors, over) = (app.clone(), capture.errors.clone(), stopped.clone());
+    // Só erros do dispositivo: bloco descartado por pico de carga não é "desconectado".
+    let (watched, errors, over) = (app.clone(), capture.stream_errors.clone(), stopped.clone());
     std::thread::spawn(move || watch_audio(&watched, has_live, &errors, &writer_dead, &over));
     // A variável é só do autoteste: no app instalado, ver a tela depende só da configuração.
     let watch = cfg.screen_context || (cfg!(debug_assertions) && std::env::var("COPILOT_SCREEN_CONTEXT").is_ok());
