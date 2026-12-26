@@ -14,7 +14,7 @@
   let busy = $state(false);
   let draft = $state("");
   let heard = $state<Spoken[]>([]);
-  let waiting = $state(false); // clicou, mas o núcleo ainda espera a fala terminar
+  let waiting = $state(""); // o que falta para a ação clicada começar
   let recorder = $state("idle");
 
   const EMPTY: Record<string, string> = {
@@ -26,11 +26,13 @@
   const run = (cmd: string, args?: Record<string, unknown>) => invoke(cmd, args).catch(() => {});
 
   /// Trava os botões já no clique; a resposta anterior fica na tela até o `live-start`.
-  async function act(cmd: string) {
-    busy = waiting = true;
+  async function act(cmd: string, hint: string) {
+    busy = true;
+    waiting = hint;
     error = "";
     await run(cmd);
-    busy = waiting = false; // o `live-done` já fez isto; garante que nada fique preso
+    busy = false;
+    waiting = ""; // o `live-done` já fez isto; garante que nada fique preso
   }
 
   function followup(e: Event) {
@@ -48,11 +50,12 @@
         asked = e.payload.question ?? "";
         answer = error = "";
         busy = true;
-        waiting = false;
+        waiting = "";
       }),
       listen<{ text: string }>("live-delta", (e) => (answer += e.payload.text)),
       listen<{ error: string | null }>("live-done", (e) => {
-        busy = waiting = false;
+        busy = false;
+        waiting = "";
         error = e.payload.error ?? "";
       }),
       listen<{ state: string }>("status", (e) => (recorder = e.payload.state)),
@@ -67,12 +70,12 @@
   <header>
     <strong>{kind || "Copiloto ao vivo"}</strong>
     <span class="grow"></span>
-    <button disabled={busy} onclick={() => act("live_suggest")}>Sugerir resposta</button>
-    <button disabled={busy} onclick={() => act("live_explain")}>Explicar tela</button>
+    <button disabled={busy} onclick={() => act("live_suggest", "ouvindo o fim da fala…")}>Sugerir resposta</button>
+    <button disabled={busy} onclick={() => act("live_explain", "escolha a área da tela…")}>Explicar tela</button>
   </header>
 
   <div class="answer" aria-live="polite">
-    {#if waiting}<p><em>ouvindo o fim da fala…</em></p>{/if}
+    {#if waiting}<p><em>{waiting}</em></p>{/if}
     {#if asked}<p class="asked">{asked}</p>{/if}
     {#if answer}
       {#each parts(answer) as p}
