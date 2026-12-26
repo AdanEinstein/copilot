@@ -38,6 +38,27 @@ const PINNED: &[(&str, &str)] = &[
     ("sherpa-onnx-whisper-turbo.tar.bz2", "b11acbbcd660b44a8e0df33724feb5aaa709cf65668f2823d59f656312544f22"),
 ];
 
+/// Confere o nome do modelo sem baixar nada. Use ao salvar a configuração.
+pub fn check_model(model: &str) -> Result<()> {
+    let pinned = model.strip_prefix("whisper-").is_some_and(|size| {
+        let file = format!("sherpa-onnx-whisper-{size}.tar.bz2");
+        PINNED.iter().any(|(name, _)| *name == file)
+    });
+    if model != DEFAULT_MODEL && !pinned {
+        bail!("modelo de transcrição desconhecido: {model}. Use parakeet, whisper-small ou whisper-turbo");
+    }
+    Ok(())
+}
+
+/// O modelo e o VAD já estão em `models`? Falso significa que o próximo uso baixa ~640 MB.
+pub fn is_ready(models: &Path, model: &str) -> bool {
+    let dir = match model.strip_prefix("whisper-") {
+        Some(size) => format!("sherpa-onnx-whisper-{size}"),
+        None => PARAKEET.into(),
+    };
+    check_model(model).is_ok() && models.join(dir).exists() && models.join(VAD).exists()
+}
+
 pub struct Transcriber {
     recognizer: OfflineRecognizer,
     vad: VadModelConfig,
@@ -47,6 +68,7 @@ impl Transcriber {
     /// `model`: "parakeet" (padrão) ou "whisper-<tamanho>" (ex.: whisper-small, whisper-turbo).
     /// Baixa o que faltar para `models`.
     pub fn new(models: &Path, model: &str) -> Result<Self> {
+        check_model(model)?;
         let path = |rel: String| Some(models.join(rel).to_string_lossy().into_owned());
         let mut cfg = OfflineRecognizerConfig::default();
         let m = &mut cfg.model_config;
@@ -164,7 +186,10 @@ fn fetch(models: &Path, file: &str) -> Result<()> {
             bail!("{file}: sha256 {got} não confere com o fixado {want}");
         }
         Some(_) => {}
-        None => eprintln!("aviso: {file} sem sha256 fixado (obtido: {got})"),
+        None => {
+            std::fs::remove_file(&tmp)?;
+            bail!("{file}: sem sha256 fixado em PINNED (obtido: {got})");
+        }
     }
 
     if file.ends_with(".tar.bz2") {
@@ -221,6 +246,16 @@ mod tests {
 
     fn seg(track: Track, start: f64, text: &str) -> Segment {
         Segment { track, start, end: start + 3.0, text: text.into() }
+    }
+
+    #[test]
+    fn check_model_accepts_only_pinned() {
+        for model in ["parakeet", "whisper-small", "whisper-turbo"] {
+            assert!(check_model(model).is_ok(), "{model}");
+        }
+        for model in ["whisper-large", "whisper-x/../y", "", "outro"] {
+            assert!(check_model(model).is_err(), "{model}");
+        }
     }
 
     #[test]
