@@ -120,6 +120,8 @@ struct Status {
 struct Live {
     segments: Arc<Mutex<Vec<stt::Segment>>>,
     worker: JoinHandle<Result<()>>,
+    /// Gravação descartada: o trabalhador larga o áudio que falta e não mostra mais nenhuma fala.
+    discarded: Arc<AtomicBool>,
 }
 
 struct Session {
@@ -295,10 +297,16 @@ fn start(app: &AppHandle) -> Result<()> {
     let live = cfg.live_transcription.then(|| {
         let (rx, segments, models, emitter) = (bus.subscribe(), Arc::new(Mutex::new(Vec::new())), st.models.clone(), app.clone());
         let (out, model) = (segments.clone(), cfg.stt_model.clone());
+        let discarded = Arc::new(AtomicBool::new(false));
+        let gone = discarded.clone();
         let worker = std::thread::spawn(move || {
             // O `Transcriber` morre dentro do `and_then`: só depois disso há memória a devolver.
             let done = stt::Transcriber::new(&models, &model).and_then(|t| {
-                t.run(rx, |s| {
+                // Descartada: o fluxo acaba no bloco seguinte, e a fala em curso (o `flush` do VAD) não aparece.
+                t.run(rx.into_iter().take_while(|_| !gone.load(Relaxed)), |s| {
+                    if gone.load(Relaxed) {
+                        return;
+                    }
                     let _ = emitter.emit("live-segment", json!({ "secs": s.start as u64, "speaker": speaker(s.track), "text": s.text }));
                     out.lock().unwrap().push(s);
                 })
@@ -306,7 +314,7 @@ fn start(app: &AppHandle) -> Result<()> {
             release_memory();
             done
         });
-        Live { segments, worker }
+        Live { segments, worker, discarded }
     });
     let (wav_rx, level_rx, out) = (bus.subscribe(), bus.subscribe(), dir.clone());
     let writer_dead = Arc::new(AtomicBool::new(false));
@@ -462,8 +470,8 @@ fn watch_screen(app: &AppHandle, dir: &Path, interval: u64, model: &str, stopped
     }
 }
 
-/// Para a captura e devolve a gravação com os WAV fechados.
-fn finish(app: &AppHandle) -> Result<Recording> {
+/// Para a captura e devolve a gravação com os WAV fechados. Com `discard`, não espera a transcrição ao vivo.
+fn finish(app: &AppHandle, discard: bool) -> Result<Recording> {
     let st = app.state::<State>();
     let Some(s) = st.session.lock().unwrap().take() else { bail!("nenhuma gravação em andamento") };
     s.capture.stop();
@@ -483,8 +491,14 @@ fn finish(app: &AppHandle) -> Result<Recording> {
         Ok(Err(e)) => Some(format!("{e:#}")),
         Err(_) => Some("o gravador de áudio falhou".into()),
     };
+    // Descarte: ninguém vai ler as falas. O trabalhador pode estar baixando o modelo (minutos, no primeiro uso):
+    // fica marcado, termina sozinho e ninguém espera por ele.
+    // ponytail: ele ainda termina o download e carrega o modelo antes de sair; cancelar no meio pede o `curl` em mãos.
+    if let (true, Some(l)) = (discard, &s.live) {
+        l.discarded.store(true, Relaxed);
+    }
     // O barramento fechou: a transcrição ao vivo termina as falas pendentes e encerra.
-    let segments = s.live.and_then(|l| match l.worker.join() {
+    let segments = s.live.filter(|_| !discard).and_then(|l| match l.worker.join() {
         Ok(Ok(())) => Some(std::mem::take(&mut *l.segments.lock().unwrap())),
         Ok(Err(e)) => {
             log(&format!("transcrição ao vivo falhou, refazendo do áudio gravado: {e:#}"));
@@ -516,7 +530,7 @@ fn stop(app: &AppHandle) -> Result<()> {
     set_status(app, "transcribing", None, None);
     let app = app.clone();
     std::thread::spawn(move || {
-        let outcome = finish(&app).and_then(|rec| {
+        let outcome = finish(&app, false).and_then(|rec| {
             let dir = rec.dir.clone();
             process(&app, rec).map_err(|e| e.context(format!("o áudio ficou em {}", dir.display())))
         });
@@ -556,7 +570,7 @@ fn record_discard(app: AppHandle) -> Cmd<()> {
         s.dir.clone()
     };
     set_status(&app, "discarding", None, None);
-    let _ = finish(&app); // falha do gravador não importa: o áudio vai embora de qualquer jeito
+    let _ = finish(&app, true); // falha do gravador não importa: o áudio vai embora de qualquer jeito
     let removed = std::fs::remove_dir_all(&dir).map_err(|e| format!("apagando {}: {e}", dir.display()));
     conclude(&app, "idle", removed.is_ok().then(|| "Gravação descartada.".into()), None);
     removed

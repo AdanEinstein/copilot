@@ -161,6 +161,10 @@ impl Transcriber {
 // ponytail: usa `curl` e `tar` do sistema (existem no Linux, macOS e Windows 10+);
 // trocar por HTTP em processo quando o instalador for para quem não é dev.
 fn fetch(models: &Path, file: &str) -> Result<()> {
+    // Um download por vez: uma gravação descartada segue baixando, e a seguinte disputaria o mesmo `.part`.
+    // Quem espera aqui encontra o modelo pronto logo abaixo.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap();
     if models.join(file.trim_end_matches(".tar.bz2")).exists() {
         return Ok(());
     }
