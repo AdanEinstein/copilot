@@ -136,6 +136,15 @@
     if (ask) await run("ask_reply", { id: ask.id, value });
   }
 
+  const focus = (el: HTMLElement) => el.focus();
+
+  /// Esc fecha só o diálogo de cima; tecla segurada não fecha os dois.
+  function escape(e: KeyboardEvent) {
+    if (e.key !== "Escape" || e.repeat || e.isComposing) return;
+    if (asks.length) answer(false);
+    else config = null;
+  }
+
   async function saveConfig() {
     if (!config) return;
     config.glossary = glossary.split(",").map((s) => s.trim()).filter(Boolean);
@@ -167,6 +176,11 @@
       }),
       listen<number[]>("levels", (e) => (levels = e.payload)),
       listen<Ask>("ask", (e) => asks.some((a) => a.id === e.payload.id) || asks.push(e.payload)),
+      listen<{ id: number }>("ask-expired", (e) => {
+        if (asks[0]?.id === e.payload.id) secret = "";
+        asks = asks.filter((a) => a.id !== e.payload.id);
+        error = "A pergunta do copiloto expirou sem resposta. Peça de novo no chat.";
+      }),
       // Citação clicada no painel flutuante.
       listen<{ path: string; block: number | null }>("open-note", (e) => open(e.payload.path, e.payload.block ?? undefined)),
       listen<{ text: string }>("chat-delta", (e) => {
@@ -191,6 +205,8 @@
     };
   });
 </script>
+
+<svelte:window onkeydown={escape} />
 
 <header>
   {#if recording}
@@ -332,35 +348,11 @@
         send();
       }}
     >
-      <input bind:value={draft} placeholder="Pergunte ou peça uma configuração" aria-label="Pergunta ao copiloto" />
+      <input bind:value={draft} disabled={asks.length > 0} placeholder="Pergunte ou peça uma configuração" aria-label="Pergunta ao copiloto" />
       <button class="primary" disabled={busy || !draft.trim()}>Enviar</button>
     </form>
   </aside>
 </main>
-
-{#if asks.length}
-  {const ask = $derived(asks[0])}
-  <div class="overlay">
-    <form
-      class="settings"
-      onsubmit={(e) => {
-        e.preventDefault();
-        answer(ask.kind === "secret" ? secret : true);
-      }}
-    >
-      <h2>{ask.title}</h2>
-      {#each ask.lines as line}<p class="change">{line}</p>{/each}
-      {#if ask.kind === "secret"}
-        <label>Este valor não aparece na conversa nem é enviado ao modelo<input type="password" autocomplete="off" bind:value={secret} /></label>
-      {/if}
-      <p>
-        <button type="button" onclick={() => answer(false)}>Cancelar</button>
-        {#if ask.allow_always}<button type="button" onclick={() => answer("always")}>Sempre permitir esta ferramenta</button>{/if}
-        <button class="primary" disabled={ask.kind === "secret" && !secret}>{ask.kind === "secret" ? "Guardar" : "Confirmar"}</button>
-      </p>
-    </form>
-  </div>
-{/if}
 
 {#if config}
   <div class="overlay">
@@ -385,10 +377,44 @@
       <label>Atalho: gravar e parar<input bind:value={config.hotkey_record} /></label>
       <label>Atalho: sugerir resposta<input bind:value={config.hotkey_suggest} /></label>
       <label>Atalho: explicar área da tela<input bind:value={config.hotkey_explain} /></label>
+      {#if error}<p class="error">{error}</p>{/if}
       <p>
         <button type="button" onclick={() => (config = null)}>Cancelar</button>
         <button class="primary">Salvar</button>
       </p>
     </form>
+  </div>
+{/if}
+
+<!-- Depois dos Ajustes no documento: a pergunta fica por cima quando os dois estão abertos. -->
+{#if asks.length}
+  {const ask = $derived(asks[0])}
+  <div class="overlay">
+    <!-- A chave recria o formulário a cada pergunta, para o foco valer também na seguinte. -->
+    {#key ask.id}
+      <form
+        class="settings"
+        onsubmit={(e) => {
+          e.preventDefault();
+          answer(ask.kind === "secret" ? secret : true);
+        }}
+      >
+        <h2>{ask.title}</h2>
+        {#each ask.lines as line}<p class="change">{line}</p>{/each}
+        {#if ask.kind === "secret"}
+          <label>Este valor não aparece na conversa nem é enviado ao modelo<input type="password" autocomplete="off" bind:value={secret} use:focus /></label>
+        {/if}
+        {#if error}<p class="error">{error}</p>{/if}
+        <p>
+          {#if ask.kind === "secret"}
+            <button type="button" onclick={() => answer(false)}>Cancelar</button>
+          {:else}
+            <button type="button" onclick={() => answer(false)} use:focus>Cancelar</button>
+          {/if}
+          {#if ask.allow_always}<button type="button" onclick={() => answer("always")}>Sempre permitir esta ferramenta</button>{/if}
+          <button class="primary" disabled={ask.kind === "secret" && !secret}>{ask.kind === "secret" ? "Guardar" : "Confirmar"}</button>
+        </p>
+      </form>
+    {/key}
   </div>
 {/if}

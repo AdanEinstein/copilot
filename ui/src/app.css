@@ -326,11 +326,15 @@ aside form {
   inset: 0;
   display: grid;
   place-items: center;
+  overflow: auto;
+  padding: 16px;
   background: rgb(0 0 0 / 0.45);
 }
 
 .settings {
   width: min(560px, 92vw);
+  max-height: calc(100vh - 32px);
+  overflow: auto;
   padding: 4px 18px 8px;
   border-radius: 10px;
   background: var(--panel);
@@ -347,6 +351,12 @@ aside form {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+
+.settings .error {
+  justify-content: flex-start;
+  color: var(--rec);
+  overflow-wrap: anywhere;
 }
 
 .settings label.check {
