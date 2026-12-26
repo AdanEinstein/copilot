@@ -4,7 +4,7 @@
 //! dos arquivos. Edições feitas fora do app (Obsidian) entram no próximo `sync`.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result, bail};
@@ -468,10 +468,7 @@ impl Store {
     /// Texto da nota. Sem `block`: tudo antes da transcrição. Com `block` (`s31`):
     /// a fala e `context` falas antes e depois.
     pub fn read(&self, path: &str, block: Option<&str>, context: usize) -> Result<String> {
-        // `path` vem do modelo: só caminhos relativos, dentro da pasta de notas.
-        if Path::new(path).is_absolute() || path.split(['/', '\\']).any(|p| p == "..") {
-            bail!("caminho fora da pasta de notas: {path}");
-        }
+        check_path(path)?;
         let md = std::fs::read_to_string(self.dir.join(path)).with_context(|| format!("lendo {path}"))?;
         let Some(block) = block.filter(|b| !b.is_empty()) else {
             return Ok(md.split("\n## Transcrição").next().unwrap_or(&md).to_string());
@@ -485,6 +482,19 @@ impl Store {
     pub fn dir(&self) -> &Path {
         &self.dir
     }
+}
+
+/// `path` vem de fora (modelo, interface): só nota `.md` relativa, dentro da pasta de notas.
+fn check_path(path: &str) -> Result<()> {
+    let p = Path::new(path);
+    // `components` pega raiz e prefixo do Windows; o `split` pega `..` com barra invertida no Linux.
+    if !p.components().all(|c| matches!(c, Component::Normal(_)))
+        || path.split(['/', '\\']).any(|part| part == "..")
+        || !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"))
+    {
+        bail!("caminho fora da pasta de notas: {path}");
+    }
+    Ok(())
 }
 
 fn walk(root: &Path, dir: &Path, out: &mut HashMap<String, i64>) -> Result<()> {
@@ -656,6 +666,26 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert_eq!(skipped, ["pessoal.md", "ruim.md"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn read_rejects_paths_outside_notes() {
+        let dir = temp();
+        let store = Store::open(&dir.join("vault"), &dir.join("data/index.sqlite")).unwrap();
+        let path = store.save(&sample()).unwrap();
+        let rejected = |p: &str| {
+            let err = store.read(p, None, 0).unwrap_err().to_string();
+            assert!(err.contains("caminho fora da pasta de notas"), "{p}: {err}");
+        };
+        for p in ["/etc/passwd", "../x.md", "a/../b.md", "a\\..\\b.md", "Reuniões/x.txt"] {
+            rejected(p);
+        }
+        #[cfg(windows)]
+        for p in ["\\Windows\\x.md", "C:x.md"] {
+            rejected(p);
+        }
+        assert!(store.read(&path, None, 0).is_ok());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
