@@ -159,6 +159,14 @@ fn secret(app: &AppHandle, name: &str, label: &str) -> Result<Value> {
         return Ok(json!({ "stored": false, "message": "valor vazio" }));
     }
     keyring::Entry::new(KEYRING_SERVICE, name)?.set_password(&value).context("gravando no cofre do sistema")?;
+    // Os conectores abertos ainda usam o valor antigo: o agente recarrega com o novo.
+    let st = app.state::<State>();
+    if st.sidecar.running() {
+        let sidecar = st.sidecar.clone();
+        std::thread::spawn(move || {
+            let _ = sidecar.call("chat.refresh", json!({}));
+        });
+    }
     Ok(json!({ "stored": true, "name": name }))
 }
 
