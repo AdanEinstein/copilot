@@ -5,7 +5,7 @@
   import { onMount, tick } from "svelte";
   import { parts } from "./text";
 
-  type Status = { state: string; message: string | null; note: string | null };
+  type Status = { state: string; message: string | null; note: string | null; elapsed_secs?: number };
   type Item = { kind: string; text: string; owner: string | null; due: string | null; done: boolean; sources: number[] };
   type Line = { id: number; secs: number; speaker: string; text: string };
   type Note = { title: string; date: string; start: string; duration_min: number; summary: string; items: Item[]; lines: Line[] };
@@ -27,6 +27,7 @@
     paused: "Pausado",
     transcribing: "Transcrevendo…",
     extracting: "Extraindo resumo e tarefas…",
+    discarding: "Descartando…",
     error: "Erro",
   };
 
@@ -48,7 +49,7 @@
   let discarding = $state(false);
 
   const recording = $derived(status.state === "recording" || status.state === "paused");
-  const working = $derived(status.state === "transcribing" || status.state === "extracting");
+  const working = $derived(["transcribing", "extracting", "discarding"].includes(status.state));
   const clock = (s: number) => [s / 3600, (s / 60) % 60, s % 60].map((n) => String(Math.floor(n)).padStart(2, "0")).join(":");
   const day = (iso: string) => iso.split("-").reverse().join("/");
 
@@ -60,6 +61,12 @@
     } catch (e) {
       error = String(e);
     }
+  }
+
+  /// O núcleo sabe quanto já foi gravado; o contador da janela só preenche entre um status e outro.
+  function applyStatus(s: Status) {
+    status = s;
+    if (typeof s.elapsed_secs === "number") elapsed = s.elapsed_secs;
   }
 
   async function refresh() {
@@ -112,10 +119,11 @@
   onMount(() => {
     const off = [
       listen<Status>("status", async (e) => {
-        status = e.payload;
-        if (status.note) {
+        const { note } = e.payload;
+        applyStatus(e.payload);
+        if (note) {
           await refresh();
-          await open(status.note);
+          await open(note);
         }
       }),
       listen<number[]>("levels", (e) => (levels = e.payload)),
@@ -127,7 +135,7 @@
         if (busy && last?.role === "assistant") last.text += e.payload.text;
       }),
     ];
-    run<Status>("status").then((s) => s && (status = s));
+    run<Status>("status").then((s) => s && applyStatus(s));
     run<Ask[]>("asks_pending").then((pending) => pending?.forEach((a) => asks.some((x) => x.id === a.id) || asks.push(a)));
     // Primeiro uso: o copiloto conduz a configuração pelo chat.
     run<Config>("config_get").then((c) => {
@@ -148,6 +156,7 @@
 <header>
   {#if recording}
     <span class={["dot", { paused: status.state === "paused" }]}></span>
+    <span>{LABEL[status.state]}</span>
     <strong class="timer">{clock(elapsed)}</strong>
     <div class="levels" title="Nível do microfone e do áudio do sistema">
       {#each ["Eu", "Outros"] as who, i}
