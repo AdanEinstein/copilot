@@ -8,7 +8,8 @@ rust-version.workspace = true
 [lib]
 # O sufixo `_lib` evita colisão com o nome do binário no Windows (cargo#8519).
 name = "copilot_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Só desktop: staticlib/cdylib servem apenas para iOS/Android e geravam ~0,7G a mais por build.
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
