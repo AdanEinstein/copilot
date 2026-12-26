@@ -1,0 +1,9 @@
+target/
+node_modules/
+dist/
+dev-vault/
+models/
+src-tauri/binaries/
+src-tauri/gen/
+*.wav
+.env

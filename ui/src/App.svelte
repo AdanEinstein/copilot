@@ -1,0 +1,279 @@
+<!-- Janela principal: gravação, notas e chat. -->
+<script lang="ts">
+  import { invoke } from "@tauri-apps/api/core";
+  import { listen } from "@tauri-apps/api/event";
+  import { onMount, tick } from "svelte";
+
+  type Status = { state: string; message: string | null; note: string | null };
+  type Item = { kind: string; text: string; owner: string | null; due: string | null; done: boolean; sources: number[] };
+  type Line = { id: number; secs: number; speaker: string; text: string };
+  type Note = { title: string; date: string; start: string; duration_min: number; summary: string; items: Item[]; lines: Line[] };
+  type Meta = { path: string; date: string; start: string; title: string };
+  type Config = { notes_dir: string; model_quality: string; model_live: string; stt_model: string; glossary: string[]; audio_retention_days: number };
+  type Message = { role: "user" | "assistant"; text: string; meta?: string };
+
+  const SECTIONS = [
+    ["decision", "Decisões"],
+    ["task", "Tarefas"],
+    ["pending", "Pendências de terceiros"],
+    ["question", "Dúvidas em aberto"],
+  ] as const;
+  const LABEL: Record<string, string> = {
+    idle: "Pronto",
+    recording: "Gravando",
+    paused: "Pausado",
+    transcribing: "Transcrevendo…",
+    extracting: "Extraindo resumo e tarefas…",
+    error: "Erro",
+  };
+
+  let status = $state<Status>({ state: "idle", message: null, note: null });
+  let levels = $state([0, 0]);
+  let elapsed = $state(0);
+  let notes = $state<Meta[]>([]);
+  let current = $state<{ path: string; note: Note } | null>(null);
+  let highlight = $state<number | null>(null);
+  let chat = $state<Message[]>([]);
+  let draft = $state("");
+  let busy = $state(false);
+  let config = $state<Config | null>(null);
+  let glossary = $state("");
+  let error = $state("");
+
+  const recording = $derived(status.state === "recording" || status.state === "paused");
+  const working = $derived(status.state === "transcribing" || status.state === "extracting");
+  const clock = (s: number) => [s / 3600, (s / 60) % 60, s % 60].map((n) => String(Math.floor(n)).padStart(2, "0")).join(":");
+  const day = (iso: string) => iso.split("-").reverse().join("/");
+
+  /// Roda um comando do núcleo e mostra o erro em vez de engolir.
+  async function run<T>(cmd: string, args?: Record<string, unknown>): Promise<T | undefined> {
+    try {
+      error = "";
+      return await invoke<T>(cmd, args);
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  async function refresh() {
+    notes = (await run<Meta[]>("notes_list")) ?? [];
+  }
+
+  async function open(path: string, block?: number) {
+    const note = await run<Note>("note_get", { path });
+    if (!note) return;
+    current = { path, note };
+    highlight = block ?? null;
+    await tick();
+    if (block) document.getElementById(`s${block}`)?.scrollIntoView({ block: "center", behavior: "smooth" });
+  }
+
+  async function send() {
+    const text = draft.trim();
+    if (!text || busy) return;
+    draft = "";
+    busy = true;
+    chat.push({ role: "user", text }, { role: "assistant", text: "" });
+    const reply = await run<{ text: string; ttft_ms: number | null; duration_ms: number }>("chat_send", { text });
+    const last = chat[chat.length - 1];
+    if (reply) {
+      last.text = reply.text;
+      last.meta = `primeiro token ${reply.ttft_ms ?? "?"} ms · total ${reply.duration_ms} ms`;
+    } else last.text ||= "Não consegui responder agora.";
+    busy = false;
+  }
+
+  /// Separa negrito e citações `[[nota#^s31]]` do texto do agente, sem usar HTML cru.
+  function parts(text: string) {
+    return text.split(/(\[\[[^\]]+\]\]|\*\*[^*\n]+\*\*)/).map((p) => {
+      const cite = p.match(/^\[\[([^\]#|]+)(?:#\^s(\d+))?/);
+      if (cite) return { cite: { path: `${cite[1]}.md`, block: cite[2] ? Number(cite[2]) : undefined } };
+      return p.startsWith("**") && p.endsWith("**") && p.length > 4 ? { bold: p.slice(2, -2) } : { text: p };
+    });
+  }
+
+  async function saveConfig() {
+    if (!config) return;
+    config.glossary = glossary.split(",").map((s) => s.trim()).filter(Boolean);
+    await run("config_set", { config });
+    if (error) return; // mantém o formulário aberto com o erro visível
+    config = null;
+    await refresh();
+  }
+
+  onMount(() => {
+    const off = [
+      listen<Status>("status", async (e) => {
+        status = e.payload;
+        if (status.note) {
+          await refresh();
+          await open(status.note);
+        }
+      }),
+      listen<number[]>("levels", (e) => (levels = e.payload)),
+      listen<{ text: string }>("chat-delta", (e) => {
+        const last = chat[chat.length - 1];
+        if (busy && last?.role === "assistant") last.text += e.payload.text;
+      }),
+    ];
+    run<Status>("status").then((s) => s && (status = s));
+    refresh();
+    const timer = setInterval(() => {
+      if (status.state === "recording") elapsed += 1;
+      else if (!recording) elapsed = 0;
+    }, 1000);
+    return () => {
+      clearInterval(timer);
+      off.forEach((p) => p.then((f) => f()));
+    };
+  });
+</script>
+
+<header>
+  {#if recording}
+    <span class={["dot", { paused: status.state === "paused" }]}></span>
+    <strong class="timer">{clock(elapsed)}</strong>
+    <div class="levels" title="Nível do microfone e do áudio do sistema">
+      {#each ["Eu", "Outros"] as who, i}
+        <span>{who}</span>
+        <meter value={Math.min(1, levels[i] * 8)}></meter>
+      {/each}
+    </div>
+    <button onclick={() => run("record_pause", { paused: status.state !== "paused" })}>{status.state === "paused" ? "Retomar" : "Pausar"}</button>
+    <button class="primary" onclick={() => run("record_stop")}>Parar e gerar nota</button>
+    <button class="danger" onclick={() => confirm("Descartar esta gravação? O áudio será apagado.") && run("record_discard")}>Descartar</button>
+  {:else}
+    <button class="record" disabled={working} onclick={() => run("record_start")}>● Gravar reunião</button>
+    <span class={["state", { error: status.state === "error" }]}>{LABEL[status.state] ?? status.state}</span>
+  {/if}
+  <span class="grow"></span>
+  <button
+    onclick={async () => {
+      config = (await run<Config>("config_get")) ?? null;
+      glossary = config?.glossary.join(", ") ?? "";
+    }}>Ajustes</button>
+</header>
+
+{#if error || status.message}
+  <p class={["banner", { error: !!error || status.state === "error" }]}>{error || status.message}</p>
+{/if}
+
+<main>
+  <nav>
+    <h2>Reuniões</h2>
+    {#each notes as n (n.path)}
+      <button class={{ active: current?.path === n.path }} onclick={() => open(n.path)}>
+        <small>{day(n.date)} · {n.start}</small>
+        {n.title}
+      </button>
+    {:else}
+      <p class="empty">Nenhuma nota ainda. Grave uma reunião para começar.</p>
+    {/each}
+  </nav>
+
+  <article>
+    {#if current}
+      {const note = $derived(current.note)}
+      {const path = $derived(current.path)}
+      <h1>{note.title}</h1>
+      <p class="meta">
+        {day(note.date)} · {note.start} · {note.duration_min} min
+        <button onclick={() => run("note_open", { path, obsidian: true })}>Abrir no Obsidian</button>
+        <button onclick={() => run("note_open", { path, obsidian: false })}>Abrir arquivo</button>
+        <button
+          disabled={working}
+          onclick={async () => {
+            const renamed = await run<string>("note_reextract", { path });
+            if (renamed) {
+              await refresh();
+              await open(renamed);
+            }
+          }}>Extrair de novo</button>
+      </p>
+      {#if note.summary}
+        <h2>Resumo</h2>
+        <p>{note.summary}</p>
+      {/if}
+      {#each SECTIONS as [kind, title]}
+        {const items = $derived(note.items.filter((i) => i.kind === kind))}
+        {#if items.length}
+          <h2>{title}</h2>
+          <ul>
+            {#each items as item}
+              <li class={{ done: item.done }}>
+                {item.text}
+                {#if item.owner}<span class="tag">@{item.owner}</span>{/if}
+                {#if item.due}<span class="tag due">📅 {day(item.due)}</span>{/if}
+                {#each item.sources as s}
+                  <button class="cite" title="Ver a fala de origem" onclick={() => open(path, s)}>{clock(note.lines.find((l) => l.id === s)?.secs ?? 0)}</button>
+                {/each}
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      {/each}
+      <h2>Transcrição</h2>
+      {#each note.lines as line (line.id)}
+        <p class={["line", { hit: highlight === line.id }]} id="s{line.id}">
+          <time>{clock(line.secs)}</time> <strong class={{ me: line.speaker === "Eu" }}>{line.speaker}</strong>
+          {line.text}
+        </p>
+      {/each}
+    {:else}
+      <p class="empty">Escolha uma reunião à esquerda, ou pergunte algo ao copiloto à direita.</p>
+    {/if}
+  </article>
+
+  <aside>
+    <h2>Copiloto</h2>
+    <div class="messages">
+      {#each chat as m}
+        <div class="msg {m.role}">
+          {#each parts(m.text) as p}
+            {#if p.cite}
+              {const c = $derived(p.cite)}
+              <button class="cite" title="Abrir o trecho de origem" onclick={() => open(c.path, c.block)}>↗ origem</button>
+            {:else if p.bold}<strong>{p.bold}</strong>{:else}{p.text}{/if}
+          {/each}
+          {#if !m.text && busy}<em>consultando as notas…</em>{/if}
+          {#if m.meta}<small>{m.meta}</small>{/if}
+        </div>
+      {:else}
+        <p class="empty">Pergunte, por exemplo: “o que preciso entregar esta semana?” ou “o que ficou decidido sobre o deploy?”</p>
+      {/each}
+    </div>
+    <form
+      onsubmit={(e) => {
+        e.preventDefault();
+        send();
+      }}
+    >
+      <input bind:value={draft} placeholder="Pergunte sobre suas reuniões" aria-label="Pergunta ao copiloto" />
+      <button class="primary" disabled={busy || !draft.trim()}>Enviar</button>
+    </form>
+  </aside>
+</main>
+
+{#if config}
+  <div class="overlay">
+    <form
+      class="settings"
+      onsubmit={(e) => {
+        e.preventDefault();
+        saveConfig();
+      }}
+    >
+      <h2>Ajustes</h2>
+      <label>Pasta das notas (pode ficar dentro do seu vault do Obsidian)<input bind:value={config.notes_dir} /></label>
+      <label>Glossário, separado por vírgula (nomes, projetos e siglas que a transcrição erra)<input bind:value={glossary} /></label>
+      <label>Modelo para extração e chat<input bind:value={config.model_quality} /></label>
+      <label>Modelo para ações ao vivo (Fase 2)<input bind:value={config.model_live} /></label>
+      <label>Modelo de transcrição<input bind:value={config.stt_model} /></label>
+      <label>Apagar o áudio bruto depois de (dias)<input type="number" min="0" bind:value={config.audio_retention_days} /></label>
+      <p>
+        <button type="button" onclick={() => (config = null)}>Cancelar</button>
+        <button class="primary">Salvar</button>
+      </p>
+    </form>
+  </div>
+{/if}

@@ -1,0 +1,537 @@
+//! Memória: notas Markdown (fonte da verdade) + índice SQLite FTS5 derivado.
+//!
+//! O índice pode ser apagado a qualquer momento: `Store::open` o reconstrói a partir
+//! dos arquivos. Edições feitas fora do app (Obsidian) entram no próximo `sync`.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, params, params_from_iter};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Decision,
+    Task,
+    Pending,
+    Question,
+}
+
+impl Kind {
+    const ALL: [Kind; 4] = [Kind::Decision, Kind::Task, Kind::Pending, Kind::Question];
+    fn heading(self) -> &'static str {
+        match self {
+            Kind::Decision => "Decisões",
+            Kind::Task => "Tarefas",
+            Kind::Pending => "Pendências de terceiros",
+            Kind::Question => "Dúvidas em aberto",
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Decision => "decision",
+            Kind::Task => "task",
+            Kind::Pending => "pending",
+            Kind::Question => "question",
+        }
+    }
+    fn checkbox(self) -> bool {
+        matches!(self, Kind::Task | Kind::Pending)
+    }
+}
+
+/// Decisão, tarefa, pendência ou dúvida. `sources` são ids de linhas da transcrição.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Item {
+    pub kind: Kind,
+    pub text: String,
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// AAAA-MM-DD
+    #[serde(default)]
+    pub due: Option<String>,
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default)]
+    pub sources: Vec<u32>,
+}
+
+/// Uma fala da transcrição. `secs` é o deslocamento desde o início da reunião.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Line {
+    pub id: u32,
+    pub secs: u64,
+    pub speaker: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Note {
+    pub title: String,
+    /// AAAA-MM-DD
+    pub date: String,
+    /// HH:MM
+    pub start: String,
+    pub duration_min: u32,
+    pub summary: String,
+    pub items: Vec<Item>,
+    pub lines: Vec<Line>,
+}
+
+fn clock(secs: u64) -> String {
+    format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+}
+
+impl Note {
+    /// Remove e devolve os itens sem origem ou com origem que não existe na
+    /// transcrição: o que o modelo não consegue apontar não entra na nota.
+    pub fn reject_unsourced(&mut self) -> Vec<Item> {
+        let ids: Vec<u32> = self.lines.iter().map(|l| l.id).collect();
+        let (ok, bad) = std::mem::take(&mut self.items).into_iter().partition(|i| !i.sources.is_empty() && i.sources.iter().all(|s| ids.contains(s)));
+        self.items = ok;
+        bad
+    }
+
+    pub fn to_markdown(&self) -> String {
+        let secs_of: HashMap<u32, u64> = self.lines.iter().map(|l| (l.id, l.secs)).collect();
+        let mut md = format!(
+            "---\ntipo: reuniao\ndata: {}\ninicio: \"{}\"\nduracao_min: {}\n---\n# {}\n\n## Resumo\n{}\n",
+            self.date,
+            self.start,
+            self.duration_min,
+            self.title,
+            self.summary.trim()
+        );
+        for kind in Kind::ALL {
+            md += &format!("\n## {}\n", kind.heading());
+            for i in self.items.iter().filter(|i| i.kind == kind) {
+                md += "- ";
+                if kind.checkbox() {
+                    md += if i.done { "[x] " } else { "[ ] " };
+                }
+                md += i.text.trim();
+                if let Some(o) = &i.owner {
+                    md += &format!(" — @{o}");
+                }
+                if let Some(d) = &i.due {
+                    md += &format!(" 📅 {d}");
+                }
+                if !i.sources.is_empty() {
+                    let links: Vec<String> =
+                        i.sources.iter().map(|s| format!("[[#^s{s}|{}]]", clock(secs_of.get(s).copied().unwrap_or(0)))).collect();
+                    md += &format!(" ({})", links.join(", "));
+                }
+                md += "\n";
+            }
+        }
+        md += "\n## Transcrição\n";
+        for l in &self.lines {
+            // Linha em branco entre falas: no Obsidian cada id de bloco precisa do seu parágrafo.
+            md += &format!("\n**[{}] {}:** {} ^s{}\n", clock(l.secs), l.speaker, l.text.trim(), l.id);
+        }
+        md
+    }
+
+    /// Lê uma nota escrita por `to_markdown`, tolerando edição manual.
+    /// Devolve `None` se o arquivo não for uma nota de reunião.
+    pub fn parse(md: &str) -> Option<Note> {
+        let body = md.strip_prefix("---\n")?;
+        let (front, body) = body.split_once("\n---\n")?;
+        let meta: HashMap<&str, &str> = front.lines().filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim(), v.trim().trim_matches('"'))).collect();
+        if meta.get("tipo") != Some(&"reuniao") {
+            return None;
+        }
+        let mut note = Note {
+            date: meta.get("data").unwrap_or(&"").to_string(),
+            start: meta.get("inicio").unwrap_or(&"").to_string(),
+            duration_min: meta.get("duracao_min").and_then(|v| v.parse().ok()).unwrap_or(0),
+            ..Default::default()
+        };
+        let mut section = "";
+        for line in body.lines() {
+            if let Some(t) = line.strip_prefix("# ") {
+                note.title = t.trim().into();
+            } else if let Some(h) = line.strip_prefix("## ") {
+                section = h.trim();
+            } else if section == "Resumo" {
+                note.summary += line;
+                note.summary += "\n";
+            } else if section == "Transcrição" {
+                note.lines.extend(parse_line(line));
+            } else if let Some(kind) = Kind::ALL.into_iter().find(|k| k.heading() == section) {
+                note.items.extend(parse_item(kind, line));
+            }
+        }
+        note.summary = note.summary.trim().into();
+        Some(note)
+    }
+}
+
+/// `**[00:12:04] Outros:** texto ^s31`
+fn parse_line(line: &str) -> Option<Line> {
+    let (time, rest) = line.strip_prefix("**[")?.split_once("] ")?;
+    let (speaker, rest) = rest.split_once(":** ")?;
+    let (text, id) = rest.rsplit_once(" ^s")?;
+    let mut secs = 0;
+    for part in time.split(':') {
+        secs = secs * 60 + part.parse::<u64>().ok()?;
+    }
+    Some(Line { id: id.trim().parse().ok()?, secs, speaker: speaker.into(), text: text.into() })
+}
+
+/// `- [ ] texto — @Dono 📅 2026-12-30 ([[#^s35|00:14:10]])`
+fn parse_item(kind: Kind, line: &str) -> Option<Item> {
+    let mut rest = line.strip_prefix("- ")?.trim();
+    let mut done = false;
+    if let Some(r) = rest.strip_prefix("[ ] ") {
+        rest = r;
+    } else if let Some(r) = rest.strip_prefix("[x] ").or_else(|| rest.strip_prefix("[X] ")) {
+        (rest, done) = (r, true);
+    }
+    let sources = rest.split("#^s").skip(1).filter_map(|s| s.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()).collect();
+    if let Some(i) = rest.find(" ([[#^s") {
+        rest = &rest[..i];
+    }
+    let mut cut = |marker: &str| {
+        let i = rest.rfind(marker)?;
+        let value = rest[i + marker.len()..].trim().to_string();
+        rest = &rest[..i];
+        Some(value)
+    };
+    let due = cut(" 📅 ");
+    let owner = cut(" — @");
+    Some(Item { kind, text: rest.trim().into(), owner, due, done, sources })
+}
+
+/// Resultado de busca: um bloco (fala, resumo ou item) de uma nota.
+#[derive(Clone, Debug, Serialize)]
+pub struct Hit {
+    pub path: String,
+    /// Id do bloco citável (`s31`), vazio para o resumo.
+    pub block: String,
+    pub kind: String,
+    pub date: String,
+    pub title: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ItemRow {
+    pub path: String,
+    pub date: String,
+    pub title: String,
+    #[serde(flatten)]
+    pub item: Item,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ItemFilter {
+    pub kind: Option<Kind>,
+    /// Trecho do nome do responsável.
+    pub owner: Option<String>,
+    /// Prazo ≥ AAAA-MM-DD
+    pub due_from: Option<String>,
+    /// Prazo ≤ AAAA-MM-DD
+    pub due_to: Option<String>,
+    pub include_done: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NoteMeta {
+    pub path: String,
+    pub date: String,
+    pub start: String,
+    pub title: String,
+}
+
+pub struct Store {
+    dir: PathBuf,
+    db: Connection,
+}
+
+impl Store {
+    /// `dir`: pasta das notas (dentro do vault). `index`: arquivo SQLite, fora do vault.
+    pub fn open(dir: &Path, index: &Path) -> Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        if let Some(parent) = index.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let db = Connection::open(index)?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS notes(path TEXT PRIMARY KEY, mtime INTEGER, title TEXT, date TEXT, start TEXT);
+             CREATE VIRTUAL TABLE IF NOT EXISTS blocks USING fts5(path UNINDEXED, block UNINDEXED, kind UNINDEXED, text, tokenize='unicode61 remove_diacritics 2');
+             CREATE TABLE IF NOT EXISTS items(path TEXT, kind TEXT, text TEXT, owner TEXT, due TEXT, done INTEGER, sources TEXT);",
+        )?;
+        let store = Store { dir: dir.to_owned(), db };
+        store.sync()?;
+        Ok(store)
+    }
+
+    /// Alinha o índice com os arquivos. Devolve quantas notas foram (re)indexadas.
+    pub fn sync(&self) -> Result<usize> {
+        let mut on_disk = HashMap::new();
+        walk(&self.dir, &self.dir, &mut on_disk)?;
+        let indexed: HashMap<String, i64> =
+            self.db.prepare("SELECT path, mtime FROM notes")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        for path in indexed.keys().filter(|p| !on_disk.contains_key(*p)) {
+            self.forget(path)?;
+        }
+        let mut changed = 0;
+        for (path, mtime) in on_disk.iter().filter(|(p, m)| indexed.get(*p) != Some(m)) {
+            self.forget(path)?;
+            let Some(note) = Note::parse(&std::fs::read_to_string(self.dir.join(path))?) else { continue };
+            self.db.execute("INSERT INTO notes VALUES (?1, ?2, ?3, ?4, ?5)", params![path, mtime, note.title, note.date, note.start])?;
+            let mut block = self.db.prepare("INSERT INTO blocks VALUES (?1, ?2, ?3, ?4)")?;
+            block.execute(params![path, "", "summary", note.summary])?;
+            for l in &note.lines {
+                block.execute(params![path, format!("s{}", l.id), "speech", format!("{}: {}", l.speaker, l.text)])?;
+            }
+            for i in &note.items {
+                let first = i.sources.first().map(|s| format!("s{s}")).unwrap_or_default();
+                block.execute(params![path, first, i.kind.name(), i.text])?;
+                let sources = i.sources.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+                self.db.execute("INSERT INTO items VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", params![path, i.kind.name(), i.text, i.owner, i.due, i.done, sources])?;
+            }
+            changed += 1;
+        }
+        Ok(changed)
+    }
+
+    fn forget(&self, path: &str) -> Result<()> {
+        for table in ["notes", "blocks", "items"] {
+            self.db.execute(&format!("DELETE FROM {table} WHERE path = ?1"), [path])?;
+        }
+        Ok(())
+    }
+
+    /// Grava a nota em `Reuniões/` e indexa. Devolve o caminho relativo.
+    pub fn save(&self, note: &Note) -> Result<String> {
+        let title: String = note.title.chars().filter(|c| !r#"/\:*?"<>|#^[]"#.contains(*c)).collect();
+        let rel = format!("Reuniões/{} {} {}.md", note.date, note.start.replace(':', ""), title.trim());
+        let path = self.dir.join(&rel);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(&path, note.to_markdown())?;
+        self.sync()?;
+        Ok(rel)
+    }
+
+    /// Busca textual (BM25, sem diferenciar acentos) em falas, resumos e itens.
+    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Hit>> {
+        // Qualquer termo serve (OR) e o BM25 ordena; aspas neutralizam a sintaxe do FTS5.
+        let terms: Vec<String> = query.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() > 1).map(|w| format!("\"{w}\"")).collect();
+        if terms.is_empty() {
+            return Ok(vec![]);
+        }
+        let hits = self
+            .db
+            .prepare(
+                "SELECT blocks.path, block, kind, date, title, snippet(blocks, 3, '', '', '…', 64)
+                 FROM blocks JOIN notes ON notes.path = blocks.path
+                 WHERE blocks MATCH ?1 ORDER BY rank LIMIT ?2",
+            )?
+            .query_map(params![terms.join(" OR "), limit as i64], |r| {
+                Ok(Hit { path: r.get(0)?, block: r.get(1)?, kind: r.get(2)?, date: r.get(3)?, title: r.get(4)?, text: r.get(5)? })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(hits)
+    }
+
+    /// Tarefas, pendências, decisões e dúvidas, com filtro por tipo, responsável e prazo.
+    pub fn items(&self, f: &ItemFilter) -> Result<Vec<ItemRow>> {
+        let mut sql = "SELECT items.path, date, title, kind, text, owner, due, done, sources
+                       FROM items JOIN notes ON notes.path = items.path WHERE 1=1"
+            .to_string();
+        let mut args: Vec<String> = vec![];
+        let mut cond = |clause: &str, value: Option<String>| {
+            if let Some(v) = value {
+                args.push(v);
+                sql += &format!(" AND {clause} ?{}", args.len());
+            }
+        };
+        cond("kind =", f.kind.map(|k| k.name().to_string()));
+        cond("owner LIKE", f.owner.as_ref().map(|o| format!("%{o}%")));
+        cond("due >=", f.due_from.clone());
+        cond("due <=", f.due_to.clone());
+        if !f.include_done {
+            sql += " AND done = 0";
+        }
+        sql += " ORDER BY due IS NULL, due, date";
+        let rows = self
+            .db
+            .prepare(&sql)?
+            .query_map(params_from_iter(args), |r| {
+                let kind: String = r.get(3)?;
+                let sources: String = r.get(8)?;
+                Ok(ItemRow {
+                    path: r.get(0)?,
+                    date: r.get(1)?,
+                    title: r.get(2)?,
+                    item: Item {
+                        kind: Kind::ALL.into_iter().find(|k| k.name() == kind).unwrap_or(Kind::Task),
+                        text: r.get(4)?,
+                        owner: r.get(5)?,
+                        due: r.get(6)?,
+                        done: r.get(7)?,
+                        sources: sources.split(',').filter_map(|s| s.parse().ok()).collect(),
+                    },
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    pub fn list(&self) -> Result<Vec<NoteMeta>> {
+        let notes = self
+            .db
+            .prepare("SELECT path, date, start, title FROM notes ORDER BY date DESC, start DESC")?
+            .query_map([], |r| Ok(NoteMeta { path: r.get(0)?, date: r.get(1)?, start: r.get(2)?, title: r.get(3)? }))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(notes)
+    }
+
+    /// Texto da nota. Sem `block`: tudo antes da transcrição. Com `block` (`s31`):
+    /// a fala e `context` falas antes e depois.
+    pub fn read(&self, path: &str, block: Option<&str>, context: usize) -> Result<String> {
+        // `path` vem do modelo: só caminhos relativos, dentro da pasta de notas.
+        if Path::new(path).is_absolute() || path.split(['/', '\\']).any(|p| p == "..") {
+            bail!("caminho fora da pasta de notas: {path}");
+        }
+        let md = std::fs::read_to_string(self.dir.join(path)).with_context(|| format!("lendo {path}"))?;
+        let Some(block) = block.filter(|b| !b.is_empty()) else {
+            return Ok(md.split("\n## Transcrição").next().unwrap_or(&md).to_string());
+        };
+        let lines: Vec<&str> = md.lines().filter(|l| l.starts_with("**[")).collect();
+        let suffix = format!(" ^{block}");
+        let Some(at) = lines.iter().position(|l| l.ends_with(&suffix)) else { bail!("bloco {block} não existe em {path}") };
+        Ok(lines[at.saturating_sub(context)..(at + context + 1).min(lines.len())].join("\n"))
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+fn walk(root: &Path, dir: &Path, out: &mut HashMap<String, i64>) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            walk(root, &path, out)?;
+        } else if path.extension().is_some_and(|e| e == "md") {
+            let mtime = entry.metadata()?.modified()?.duration_since(UNIX_EPOCH)?.as_millis() as i64;
+            out.insert(path.strip_prefix(root)?.to_string_lossy().replace('\\', "/"), mtime);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Note {
+        Note {
+            title: "Alinhamento do deploy".into(),
+            date: "2026-12-25".into(),
+            start: "14:30".into(),
+            duration_min: 47,
+            summary: "Deploy movido para quinta. Runbook precisa de atualização.".into(),
+            items: vec![
+                Item { kind: Kind::Decision, text: "Deploy passa para quinta.".into(), owner: None, due: None, done: false, sources: vec![31] },
+                Item {
+                    kind: Kind::Task,
+                    text: "Atualizar o runbook".into(),
+                    owner: Some("Eu".into()),
+                    due: Some("2026-12-30".into()),
+                    done: false,
+                    sources: vec![35, 31],
+                },
+                Item {
+                    kind: Kind::Pending,
+                    text: "Enviar as credenciais de homologação".into(),
+                    owner: Some("Fulano de Tal".into()),
+                    due: Some("2027-01-15".into()),
+                    done: false,
+                    sources: vec![35],
+                },
+                Item { kind: Kind::Question, text: "Quem aprova a janela de manutenção?".into(), owner: None, due: None, done: false, sources: vec![31] },
+            ],
+            lines: vec![
+                Line { id: 31, secs: 724, speaker: "Outros".into(), text: "a gente move o deploy pra quinta então".into() },
+                Line { id: 35, secs: 850, speaker: "Eu".into(), text: "eu atualizo o runbook até segunda, sem exceção".into() },
+            ],
+        }
+    }
+
+    fn temp() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("copilot-store-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn markdown_roundtrip() {
+        let note = sample();
+        assert_eq!(Note::parse(&note.to_markdown()), Some(note));
+        assert_eq!(Note::parse("# nota qualquer do vault\n"), None);
+    }
+
+    #[test]
+    fn rejects_items_without_real_source() {
+        let mut note = sample();
+        note.items[0].sources = vec![999]; // bloco inventado
+        note.items[3].sources = vec![]; // sem origem
+        let bad = note.reject_unsourced();
+        assert_eq!((bad.len(), note.items.len()), (2, 2));
+    }
+
+    #[test]
+    fn index_search_items_and_rebuild() {
+        let dir = temp();
+        let (vault, index) = (dir.join("vault"), dir.join("data/index.sqlite"));
+        let store = Store::open(&vault, &index).unwrap();
+        let path = store.save(&sample()).unwrap();
+
+        // Busca sem acento acha texto com acento, e devolve o bloco citável.
+        let hits = store.search("manutencao", 5).unwrap();
+        assert_eq!(hits[0].kind, "question");
+        assert_eq!(store.search("runbook segunda", 5).unwrap()[0].block, "s35");
+        assert!(store.search("\"*( OR", 5).unwrap().is_empty()); // sintaxe FTS hostil não quebra
+
+        // Filtro por prazo: só o que vence na semana.
+        let week = ItemFilter { due_from: Some("2026-12-28".into()), due_to: Some("2027-01-03".into()), ..Default::default() };
+        let due: Vec<String> = store.items(&week).unwrap().into_iter().map(|r| r.item.text).collect();
+        assert_eq!(due, ["Atualizar o runbook"]);
+        assert_eq!(store.items(&ItemFilter { owner: Some("fulano".into()), ..Default::default() }).unwrap().len(), 1);
+
+        // Leitura de bloco com contexto; caminho hostil é recusado.
+        assert!(store.read(&path, Some("s35"), 1).unwrap().contains("move o deploy"));
+        assert!(!store.read(&path, None, 0).unwrap().contains("**["));
+        assert!(store.read("../../etc/passwd", None, 0).is_err());
+
+        // Edição manual (Obsidian) entra no índice no próximo sync.
+        let file = vault.join(&path);
+        let edited = std::fs::read_to_string(&file).unwrap().replace("- [ ] Atualizar o runbook", "- [x] Atualizar o runbook");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&file, edited).unwrap();
+        assert_eq!(store.sync().unwrap(), 1);
+        assert!(store.items(&week).unwrap().is_empty());
+
+        // Índice apagado é reconstruído só com os arquivos.
+        drop(store);
+        std::fs::remove_file(&index).unwrap();
+        let store = Store::open(&vault, &index).unwrap();
+        assert_eq!(store.list().unwrap().len(), 1);
+        assert_eq!(store.search("credenciais", 5).unwrap().len(), 1);
+
+        // Arquivo apagado some do índice.
+        std::fs::remove_file(&file).unwrap();
+        store.sync().unwrap();
+        assert!(store.list().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

@@ -1,0 +1,10 @@
+[package]
+name = "probe"
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+audio = { version = "0.1.0", path = "../audio" }
+stt = { version = "0.1.0", path = "../stt" }

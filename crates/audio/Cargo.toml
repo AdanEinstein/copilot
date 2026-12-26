@@ -1,0 +1,16 @@
+[package]
+name = "audio"
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+hound = "3.5.1"
+
+# PipeWire nativo no Linux; WASAPI/CoreAudio são o padrão nos outros.
+[target.'cfg(target_os = "linux")'.dependencies]
+cpal = { version = "0.18.2", features = ["pipewire"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+cpal = "0.18.2"

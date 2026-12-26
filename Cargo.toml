@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "src-tauri"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+rust-version = "1.92"
+
+[profile.dev]
+debug = "line-tables-only"
+
+# Só o que roda em tempo real é otimizado em debug. Otimizar todas as dependências
+# ("*") levou o build limpo a 8min37s nesta máquina.
+[profile.dev.package.audio]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
