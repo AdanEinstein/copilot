@@ -7,12 +7,11 @@
   --muted: light-dark(#605e58, #a6a39c); /* 4,5:1 ou mais em --bg, --panel e --hit */
   --line: light-dark(#e3e1dc, #34373b); /* só divisória: não delimita controle */
   --edge: light-dark(#85827b, #7b7e83); /* borda de controle: 3:1 ou mais em --bg e --panel */
-  --accent: light-dark(#2f5fd0, #8ab0ff);
-  --on-accent: light-dark(#ffffff, #10131a);
-  --select: light-dark(#e9eefb, #2b3550); /* item escolhido e citação */
+  --accent: #ef4444; /* o coral do ponto da logo, igual nos dois temas: botão principal e ponto de gravação */
+  --on-accent: #10131a; /* tinta sobre o coral, como na logo; branco não chega a 4,5:1 */
+  --accent-text: light-dark(#c42121, #f87171); /* a marca em texto: fala do usuário, ação irreversível armada e erro */
+  --select: light-dark(#e4e2dc, #34373b); /* item escolhido e citação: neutro, para o coral continuar raro */
   --hover: light-dark(#ecebe6, #2e3034);
-  --rec: light-dark(#dc2626, #f04545); /* só o ponto de gravação */
-  --danger: light-dark(#c42121, #f87171); /* texto de ação destrutiva e de erro */
   --hit: light-dark(#fff3c4, #4a3f12);
   --veil: rgb(0 0 0 / 0.45);
   font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -38,7 +37,7 @@ body {
 }
 
 ::selection {
-  background: var(--select);
+  background: color-mix(in oklab, var(--accent) 30%, var(--panel));
   color: var(--text);
 }
 
@@ -101,8 +100,9 @@ select:disabled {
   cursor: default;
 }
 
+/* Anel na cor do texto: em coral, um campo em foco pareceria um campo com erro. */
 :focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--text);
   outline-offset: 2px;
 }
 
@@ -120,8 +120,9 @@ button.primary:active:not(:disabled) {
   background: color-mix(in oklab, var(--accent) 74%, var(--text));
 }
 
+/* Só a ação irreversível já armada: o gatilho ("Descartar", "Apagar") é um botão comum. */
 button.danger {
-  color: var(--danger);
+  color: var(--accent-text);
 }
 
 button.small {
@@ -139,6 +140,11 @@ button.record {
   align-items: center;
   gap: 8px;
   font-weight: 600;
+}
+
+/* Dentro do botão de gravar o ponto é da cor do texto: coral sobre coral sumiria. */
+button.record .dot {
+  background: currentColor;
 }
 
 button[aria-expanded="true"] {
@@ -218,7 +224,7 @@ header {
   width: 10px;
   height: 10px;
   border-radius: 50%;
-  background: var(--rec);
+  background: var(--accent);
 }
 
 .dot.live {
@@ -284,7 +290,7 @@ header {
 }
 
 .error {
-  color: var(--danger);
+  color: var(--accent-text);
 }
 
 .banner {
@@ -470,7 +476,6 @@ li.done .text {
   background: var(--select);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
-  color: var(--accent);
 }
 
 .cite:hover:not(:disabled) {
@@ -517,7 +522,7 @@ li.done .text {
 
 .line strong.me,
 .heard strong.me {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 aside {

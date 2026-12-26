@@ -413,10 +413,10 @@
     {#if armed === "discard"}
       {@render confirm("Apagar o áudio", () => leave("record_discard"))}
     {:else}
-      <button class="danger" data-trigger="discard" onclick={() => (armed = "discard")}>Descartar</button>
+      <button data-trigger="discard" onclick={() => (armed = "discard")}>Descartar</button>
     {/if}
   {:else}
-    <button class="record" disabled={working || starting} title={hotkey && `Atalho: ${hotkey}`} {@attach returns("idle")} onclick={record}><span class="dot" aria-hidden="true"></span>{starting ? "Iniciando…" : "Gravar reunião"}</button>
+    <button class="record primary" disabled={working || starting} title={hotkey && `Atalho: ${hotkey}`} {@attach returns("idle")} onclick={record}><span class="dot" aria-hidden="true"></span>{starting ? "Iniciando…" : "Gravar reunião"}</button>
     {#if working}
       <span class="working" tabindex="-1" {@attach returns("idle")}><progress aria-hidden="true"></progress>{LABEL[status.state]}</span>
     {:else}
@@ -478,7 +478,7 @@
             {#if armed === `delete:${p.name}`}
               {@render confirm("Apagar o áudio", () => deleteSession(p.name), working, true)}
             {:else}
-              <button class="small danger" disabled={working} data-trigger="delete:{p.name}" onclick={() => (armed = `delete:${p.name}`)}>Apagar</button>
+              <button class="small" disabled={working} data-trigger="delete:{p.name}" onclick={() => (armed = `delete:${p.name}`)}>Apagar</button>
             {/if}
           </div>
         {/each}

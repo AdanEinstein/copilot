@@ -8,12 +8,11 @@ colors:
   ink-muted: "#605e58"
   rule: "#e3e1dc"
   control-edge: "#85827b"
-  action-blue: "#2f5fd0"
-  on-action: "#ffffff"
-  selection-tint: "#e9eefb"
+  logo-coral: "#ef4444"
+  on-coral: "#10131a"
+  coral-text: "#c42121"
+  selection-tint: "#e4e2dc"
   hover-tint: "#ecebe6"
-  record-red: "#dc2626"
-  danger-red: "#c42121"
   citation-highlight: "#fff3c4"
 typography:
   title:
@@ -70,13 +69,13 @@ components:
   button-hover:
     backgroundColor: "{colors.hover-tint}"
   button-primary:
-    backgroundColor: "{colors.action-blue}"
-    textColor: "{colors.on-action}"
+    backgroundColor: "{colors.logo-coral}"
+    textColor: "{colors.on-coral}"
     rounded: "{rounded.md}"
     padding: "5px 11px"
   button-danger:
     backgroundColor: "{colors.sheet}"
-    textColor: "{colors.danger-red}"
+    textColor: "{colors.coral-text}"
     rounded: "{rounded.md}"
     padding: "5px 11px"
   button-small:
@@ -90,7 +89,7 @@ components:
     padding: "6px 9px"
   citation-chip:
     backgroundColor: "{colors.selection-tint}"
-    textColor: "{colors.action-blue}"
+    textColor: "{colors.ink}"
     typography: "{typography.meta}"
     rounded: "{rounded.pill}"
     padding: "0 8px"
@@ -115,45 +114,44 @@ components:
 
 A interface é papel de ata. A nota da reunião ocupa a folha clara no centro; a barra, a lista e o Copiloto ficam no tom de papel recuado em volta dela. O texto vem primeiro, e todo item extraído carrega a marca de onde saiu: um horário clicável que leva à fala.
 
-O visual é neutro por decisão. Não há elemento de marca dentro da janela, nem gradiente, sombra de enfeite ou ilustração. O que desenha a tela são os estados: gravando, em pausa, gerando a nota, confirmação armada, item escolhido. Cada um tem forma própria e fica à vista sem pedir atenção. Durante a reunião o app não se mexe além do ponto de gravação.
+As cores da janela são as três da logo: a tinta escura, o papel claro e o coral do ponto. Tinta e papel fazem quase tudo. O coral aparece pouco e sempre no mesmo papel: o botão principal de cada contexto e o ponto de gravação. Não há gradiente, sombra de enfeite nem ilustração. O que desenha a tela são os estados: gravando, em pausa, gerando a nota, confirmação armada, item escolhido. Durante a reunião o app não se mexe além do ponto de gravação.
 
 Os temas claro e escuro são a mesma folha em duas luzes, escolhidos pelo sistema. Os valores do cabeçalho deste arquivo são os do tema claro; o par escuro de cada um está em `ui/src/app.css` e em `.impeccable/design.json`.
 
 **Key Characteristics:**
 - Folha de leitura clara no centro, apoio recuado em volta.
 - Fonte do sistema, uma família só.
-- Um único azul, usado só para ação, escolha e origem.
-- Vermelho raro e com dois papéis que não se misturam.
+- As três cores da logo: tinta, papel e coral.
+- Coral raro: botão principal e ponto de gravação.
 - Movimento só para mudança de estado.
 
 ## Colors
 
-Neutros quentes de papel, um azul de ação e dois vermelhos com trabalho separado.
+Neutros quentes de papel e um coral, tirados da logo.
 
 ### Primary
-- **Azul de Ação** (#2f5fd0; no escuro #8ab0ff): botão primário, anel de foco, texto das citações, nome "Eu" na transcrição. Sobre ele o texto é **Sobre a Ação** (#ffffff; no escuro #10131a).
-
-### Secondary
-- **Vermelho de Gravação** (#dc2626; no escuro #f04545): o ponto de gravação, e nada mais.
-- **Vermelho de Perigo** (#c42121; no escuro #f87171): texto de ação destrutiva e de erro.
+- **Coral da Logo** (#ef4444, igual nos dois temas): o ponto da logo. Preenche o botão principal e o ponto de gravação; colore a caixa marcada e a seleção de texto. Sobre ele o texto é **Tinta sobre Coral** (#10131a), como na logo: branco não chega a 4,5:1.
+- **Coral de Texto** (#c42121; no escuro #f87171): o coral com contraste para texto. Nome "Eu" na transcrição, ação irreversível já armada e mensagem de erro.
 
 ### Neutral
-- **Papel** (#f6f5f2; no escuro #1b1c1e): fundo recuado da barra, da lista e do Copiloto.
+- **Papel** (#f6f5f2; no escuro #1b1c1e): fundo recuado da barra, da lista e do Copiloto. É o papel das barras da logo.
 - **Folha** (#ffffff; no escuro #232528): superfície de leitura da nota e fundo de todo controle.
-- **Tinta** (#1f2328; no escuro #e6e4df): texto.
+- **Tinta** (#1f2328; no escuro #e6e4df): texto e anel de foco. É o fundo da logo.
 - **Tinta Apagada** (#605e58; no escuro #a6a39c): rótulos de seção, metadados, dicas.
 - **Pauta** (#e3e1dc; no escuro #34373b): divisórias entre regiões.
 - **Borda de Controle** (#85827b; no escuro #7b7e83): contorno de botão, campo e caixa.
-- **Tinta de Escolha** (#e9eefb; no escuro #2b3550): linha escolhida na lista, fundo da citação, botão "Copiloto" aberto, seleção de texto.
+- **Tinta de Escolha** (#e4e2dc; no escuro #34373b): linha escolhida na lista, fundo da citação, botão "Copiloto" aberto.
 - **Tinta de Passagem** (#ecebe6; no escuro #2e3034): fundo do botão sob o cursor.
 - **Marca-texto** (#fff3c4; no escuro #4a3f12): a fala de origem logo depois do salto da citação.
 
 ### Named Rules
-**A Regra dos Dois Vermelhos.** O ponto de gravação usa Vermelho de Gravação. Texto vermelho é sempre Vermelho de Perigo. Um nunca faz o trabalho do outro: o de gravação não tem contraste para texto no escuro.
+**A Regra do Coral Raro.** Em cada contexto há no máximo um botão preenchido de coral: "Gravar reunião" parado, "Parar e gerar nota" gravando, "Retomar" em pausa, "Salvar", "Enviar", "Confirmar". Escolha, citação e passagem do cursor são neutras, para o coral não virar ruído.
+
+**A Regra do Perigo sem Cor.** A marca é vermelha, então vermelho não pode ser o aviso de perigo. O gatilho de uma ação destrutiva ("Descartar", "Apagar", "Gerar de novo") é um botão comum. O que protege é o nome da consequência e os dois cliques. Só a ação já armada ("Apagar o áudio", "Substituir") leva Coral de Texto, por no máximo dez segundos.
 
 **A Regra da Pauta.** Pauta separa regiões e não delimita controle. Tudo em que se clica ou digita leva Borda de Controle, com 3:1 ou mais sobre Papel e sobre Folha. A exceção é a linha da lista de reuniões, que não tem borda e mostra o estado pelo fundo.
 
-**A Regra do Azul Único.** O azul marca o que age, o que está escolhido e o que leva à origem. Não decora.
+**A Regra do Foco em Tinta.** O anel de foco é da cor do texto, nunca coral: um campo com contorno vermelho parece um campo com erro.
 
 ## Typography
 
@@ -194,32 +192,32 @@ Plano. A profundidade vem da diferença entre Papel e Folha e das linhas de Paut
 
 ## Shapes
 
-Cantos discretos e constantes: 6px em botão e campo, 8px em caixa de confirmação e balão do usuário, 10px no diálogo, 4px na linha da transcrição, 12px (pílula) na citação. Bordas de 1px. Os únicos círculos são o ponto de gravação (10px) e o anel de pausa.
+Cantos discretos e constantes: 6px em botão e campo, 8px em caixa de confirmação e balão do usuário, 10px no diálogo, 4px na linha da transcrição, 12px (pílula) na citação. Bordas de 1px. Os únicos círculos são o ponto de gravação (10px) e o anel de pausa, como o ponto da logo.
 
 ## Components
 
 ### Buttons
 - **Padrão**: Folha, Borda de Controle, 6px de canto, 5px 11px. Sob o cursor, Tinta de Passagem; pressionado, Pauta; desabilitado, 50% de opacidade.
-- **Primário**: Azul de Ação com texto Sobre a Ação. Um por contexto: "Parar e gerar nota" gravando, "Retomar" em pausa, "Salvar", "Enviar", "Confirmar".
-- **Destrutivo**: o padrão com texto em Vermelho de Perigo.
+- **Primário**: Coral da Logo com texto em Tinta sobre Coral. Um por contexto.
+- **Gravar**: o primário em peso 600, com um ponto em Tinta sobre Coral à esquerda. É a logo virada em botão.
+- **Destrutivo armado**: o padrão com texto em Coral de Texto. Só existe depois do primeiro clique.
 - **Pequeno**: 12px, 2px 8px, 24px de altura mínima. Ações da nota, lista e rodapés de apoio.
-- **Gravar**: o padrão em peso 600 com o ponto de gravação parado à esquerda.
-- **Foco**: contorno de 2px em Azul de Ação com 2px de afastamento, em todo elemento focável.
+- **Foco**: contorno de 2px em Tinta com 2px de afastamento, em todo elemento focável.
 
 ### Confirmação em dois cliques (assinatura)
-Ação destrutiva não abre diálogo. O gatilho ("Descartar", "Apagar", "Gerar de novo") dá lugar ao par "Manter" + ação nomeada ("Apagar o áudio", "Substituir"). "Manter" tem no mínimo 100px e ocupa o lugar do gatilho: um duplo clique não apaga nada. O foco vai para "Manter". Esc ou 10 segundos desarmam, e o foco volta ao gatilho.
+Ação destrutiva não abre diálogo. O gatilho, um botão comum, dá lugar ao par "Manter" + ação nomeada ("Apagar o áudio", "Substituir"). "Manter" tem no mínimo 100px e ocupa o lugar do gatilho: um duplo clique não apaga nada. O foco vai para "Manter". Esc ou 10 segundos desarmam, e o foco volta ao gatilho.
 
 ### Citation chip (assinatura)
-Pílula em Tinta de Escolha com texto em Azul de Ação, 12px, 24px de altura. Na nota mostra o horário da fala; no chat e no painel, a palavra "origem". O clique é o salto da citação: a nota rola até a fala, a linha acende em Marca-texto por cerca de dois segundos e apaga sozinha, e um botão "Voltar" fica preso ao topo.
+Pílula em Tinta de Escolha com texto em Tinta, 12px, 24px de altura. Na nota mostra o horário da fala; no chat e no painel, a palavra "origem". O clique é o salto da citação: a nota rola até a fala, a linha acende em Marca-texto por cerca de dois segundos e apaga sozinha, e um botão "Voltar" fica preso ao topo.
 
 ### Inputs
-Folha com Borda de Controle, 6px de canto, 6px 9px. Marcador de exemplo em Tinta Apagada. Rótulo acima do campo, em 13px, com dica em 12px abaixo. O campo do chat cresce com o texto; Enter envia e Shift+Enter quebra a linha.
+Folha com Borda de Controle, 6px de canto, 6px 9px. Marcador de exemplo em Tinta Apagada. Rótulo acima do campo, em 13px, com dica em 12px abaixo. O campo do chat cresce com o texto; Enter envia e Shift+Enter quebra a linha. Caixa marcada em Coral da Logo.
 
 ### List rows
 Linha da lista de reuniões e dos resultados de busca: sem borda, 6px 9px. Sob o cursor, Tinta de Passagem; a escolhida, Tinta de Escolha com `aria-current`.
 
 ### Recording indicator
-Ponto de 10px em Vermelho de Gravação que pulsa (opacidade, 1,2s) enquanto grava. Em pausa vira um anel de 2px em Tinta Apagada, sem preenchimento. Ao lado, o estado em negrito e o cronômetro em algarismos tabulares.
+Ponto de 10px em Coral da Logo que pulsa (opacidade, 1,2s) enquanto grava. Em pausa vira um anel de 2px em Tinta Apagada, sem preenchimento. Ao lado, o estado em negrito e o cronômetro em algarismos tabulares.
 
 ### Dialogs
 `<dialog>` nativo e modal: 560px, Folha, 10px de canto, título em 16px, corpo que rola e rodapé sempre à vista com as ações à direita. Ajustes agrupa os campos em "Notas", "Durante a reunião", "Atalhos" e "Ferramentas sempre permitidas"; "Modelos" fica recolhido.
@@ -230,16 +228,19 @@ A fala do usuário é um balão em Folha com borda de Pauta, recuado 40px. A res
 ## Do's and Don'ts
 
 ### Do:
+- **Do** usar o Coral da Logo (#ef4444) com texto em Tinta sobre Coral (#10131a), nunca com texto branco.
+- **Do** manter um só botão coral por contexto.
 - **Do** usar Borda de Controle (#85827b) em todo controle e Pauta (#e3e1dc) só em divisória.
 - **Do** dar a cada estado uma forma além da cor: texto, anel, fundo ou rótulo "Erro:".
-- **Do** manter um só botão primário por contexto.
 - **Do** escrever o nome da consequência no botão destrutivo: "Apagar o áudio", não "Sim".
 - **Do** devolver o foco a quem abriu um diálogo ou armou uma confirmação.
 - **Do** respeitar `prefers-reduced-motion`: o ponto fica aceso e o destaque da citação fica até o Esc.
 
 ### Don't:
-- **Don't** usar Vermelho de Gravação (#dc2626) em texto, nem vermelho como enfeite.
-- **Don't** pôr elemento de marca, ilustração, gradiente ou sombra decorativa na janela.
+- **Don't** usar o Coral da Logo (#ef4444) em texto: para texto existe o Coral de Texto (#c42121).
+- **Don't** pintar de coral o gatilho de uma ação destrutiva, a linha escolhida, a citação ou o anel de foco.
+- **Don't** acrescentar uma segunda cor de destaque: as cores da janela são as da logo.
+- **Don't** pôr ilustração, gradiente ou sombra decorativa na janela.
 - **Don't** usar emoji ou glifo Unicode no lugar de ícone.
 - **Don't** descer de 12px nem acrescentar uma segunda família de fonte.
 - **Don't** deixar botão encolher ou quebrar linha na barra.

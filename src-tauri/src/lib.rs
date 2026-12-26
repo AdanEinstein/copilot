@@ -1312,6 +1312,29 @@ fn purge_old_audio(sessions: &Path, days: u64, skip: Option<&Path>) {
     }
 }
 
+/// No Wayland a janela não carrega ícone: o GNOME procura uma entrada `.desktop` cujo
+/// `StartupWMClass` seja o id que o app anuncia (`copilot`) e, sem ela, mostra a engrenagem genérica.
+/// O pacote instalado traz a sua; rodando do repositório não há nenhuma, então esta grava uma,
+/// fora do menu de aplicativos, que só liga a janela ao ícone. Vale a partir da abertura seguinte.
+// ponytail: só em desenvolvimento e só no Linux; um binário de release copiado à mão fica sem ícone até ser instalado pelo pacote.
+#[cfg(all(target_os = "linux", debug_assertions))]
+fn dev_desktop_entry() {
+    let Some(share) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))) else { return };
+    let Ok(exe) = std::env::current_exe() else { return };
+    let entry = format!(
+        "[Desktop Entry]\nType=Application\nName=Copilot (desenvolvimento)\nExec=\"{}\"\nIcon={}/icons/icon.png\nStartupWMClass=copilot\nNoDisplay=true\n",
+        exe.display(),
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let file = share.join("applications/copilot-dev.desktop");
+    if std::fs::read_to_string(&file).is_ok_and(|current| current == entry) {
+        return;
+    }
+    if let Err(e) = std::fs::create_dir_all(file.parent().unwrap()).and_then(|()| std::fs::write(&file, entry)) {
+        log(&format!("não consegui gravar {}: {e}", file.display()));
+    }
+}
+
 fn setup(app: &AppHandle) -> Result<()> {
     let mut data = app.path().app_data_dir()?;
     // COPILOT_CONFIG_FILE: só para testes, para não mexer na configuração de verdade.
@@ -1377,6 +1400,9 @@ fn setup(app: &AppHandle) -> Result<()> {
     if may_purge {
         purge_old_audio(&data.join("sessions"), cfg.audio_retention_days, None);
     }
+
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    dev_desktop_entry();
 
     let toggle = MenuItem::with_id(app, "toggle", "Gravar", true, None::<&str>)?;
     let suggest = MenuItem::with_id(app, "suggest", "Sugerir resposta", true, None::<&str>)?;

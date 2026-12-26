@@ -27,7 +27,8 @@ Decisões da Fase 2:
 - **Busca na lista usa o índice FTS5 que já existia** (`notes_search`), sem sincronizar a cada tecla.
 - **Diálogos são `<dialog>` nativos** (`showModal`): foco preso e fundo inerte sem código próprio. O Esc continua tratado pela janela, para a tecla segurada não fechar dois.
 - **Copiloto recolhível**: abaixo de 1000 px de largura ele começa fechado e a nota fica com a largura toda; o botão "Copiloto" abre e fecha em qualquer largura.
-- **Vermelho tem dois papéis separados**: `--rec` é só o ponto de gravação; `--danger` é texto de ação destrutiva e de erro.
+- **A cor principal é o coral do ponto da logo** (`#ef4444`), com texto em tinta por cima, como na logo: texto branco fica em 3,76:1. Como a marca é vermelha, perigo não tem cor: o gatilho de uma ação destrutiva é um botão comum, e só a ação já armada leva texto coral. O anel de foco é da cor do texto, para um campo em foco não parecer um campo com erro.
+- **Ícone na barra do Linux em desenvolvimento**: no Wayland a janela não carrega ícone, e o GNOME procura uma entrada `.desktop` com `StartupWMClass` igual ao id que o app anuncia (`copilot`, medido com `WAYLAND_DEBUG`). O pacote instalado traz a sua; o binário de desenvolvimento grava `~/.local/share/applications/copilot-dev.desktop`, fora do menu de aplicativos. Sem `enableGTKAppId`: o id passaria a ser o identificador do app, que não bate com o nome da entrada do pacote.
 
 Desvios em relação ao texto abaixo, decididos durante a implementação:
 
