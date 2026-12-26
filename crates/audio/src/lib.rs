@@ -68,6 +68,8 @@ pub struct Capture {
     paused: Arc<AtomicBool>,
     /// Erros de stream + blocos descartados por fila cheia.
     pub errors: Arc<AtomicU64>,
+    /// Erros que o dispositivo reportou (ex.: desconectado). Não conta blocos descartados.
+    pub stream_errors: Arc<AtomicU64>,
     /// Descrição dos dispositivos abertos, na ordem de `Track::ALL`.
     pub devices: [String; 2],
 }
@@ -86,6 +88,7 @@ impl Capture {
             bus,
             paused,
             errors,
+            stream_errors: Arc::new(AtomicU64::new(0)),
             devices: [describe(&mic), describe(&sys)],
         };
         for (dev, track) in [(mic, Track::Mic), (sys, Track::System)] {
@@ -151,12 +154,12 @@ fn open(dev: &cpal::Device, track: Track, cap: &Capture, t0: Instant) -> Result<
     let cfg = if dev.supports_input() { dev.default_input_config() } else { dev.default_output_config() }?;
     let (channels, rate) = (cfg.channels() as usize, cfg.sample_rate());
     let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(256);
-    let errors = cap.errors.clone();
+    let (errors, stream_errors) = (cap.errors.clone(), cap.stream_errors.clone());
 
     let stream = match cfg.sample_format() {
-        SampleFormat::F32 => build::<f32>(dev, cfg.config(), channels, tx, errors, track),
-        SampleFormat::I16 => build::<i16>(dev, cfg.config(), channels, tx, errors, track),
-        SampleFormat::I32 => build::<i32>(dev, cfg.config(), channels, tx, errors, track),
+        SampleFormat::F32 => build::<f32>(dev, cfg.config(), channels, tx, errors, stream_errors, track),
+        SampleFormat::I16 => build::<i16>(dev, cfg.config(), channels, tx, errors, stream_errors, track),
+        SampleFormat::I32 => build::<i32>(dev, cfg.config(), channels, tx, errors, stream_errors, track),
         other => Err(anyhow!("formato de amostra não suportado: {other:?}")),
     }?;
     stream.play()?;
@@ -213,6 +216,7 @@ fn build<T>(
     channels: usize,
     tx: mpsc::SyncSender<Vec<f32>>,
     errors: Arc<AtomicU64>,
+    stream_errors: Arc<AtomicU64>,
     track: Track,
 ) -> Result<cpal::Stream>
 where
@@ -232,6 +236,7 @@ where
         move |e| {
             eprintln!("stream {track:?}: {e}");
             errors.fetch_add(1, Relaxed);
+            stream_errors.fetch_add(1, Relaxed);
         },
         None,
     )?;
@@ -252,7 +257,8 @@ impl Resampler {
     const TAPS: usize = 63;
 
     pub fn new(in_rate: u32) -> Self {
-        let fc = 7200.0 / in_rate as f64; // corte abaixo de Nyquist de 16 kHz
+        // Corte abaixo do Nyquist da saída (16 kHz) e da entrada (headset em 8 kHz).
+        let fc = 7200.0_f64.min(0.45 * in_rate as f64) / in_rate as f64;
         let mid = (Self::TAPS - 1) as f64 / 2.0;
         let mut taps: Vec<f64> = (0..Self::TAPS)
             .map(|n| {
@@ -321,17 +327,27 @@ pub fn record_wav(rx: mpsc::Receiver<PcmChunk>, dir: &Path) -> Result<()> {
 
 /// Lê um WAV 16 kHz mono como fluxo de blocos de 100 ms (mesmo formato do barramento).
 pub fn read_wav(path: &Path, track: Track) -> Result<impl Iterator<Item = PcmChunk>> {
-    let mut reader = hound::WavReader::open(path).with_context(|| format!("abrindo {}", path.display()))?;
+    let reader = hound::WavReader::open(path).with_context(|| format!("abrindo {}", path.display()))?;
     let spec = reader.spec();
     if spec.sample_rate != RATE || spec.channels != 1 || spec.bits_per_sample != 16 {
         return Err(anyhow!("{}: esperado 16 kHz mono i16, veio {spec:?}", path.display()));
     }
-    let samples: Vec<f32> = reader.samples::<i16>().map(|s| s.map(|v| v as f32 / i16::MAX as f32)).collect::<Result<_, _>>()?;
-    let block = RATE as usize / 10;
-    Ok((0..samples.len()).step_by(block).map(move |i| PcmChunk {
-        track,
-        start: i as u64,
-        samples: samples[i..(i + block).min(samples.len())].into(),
+    let name = path.display().to_string();
+    // ponytail: a assinatura não tem canal de erro; uma leitura que falha no meio encerra o fluxo com aviso.
+    let mut samples = reader
+        .into_samples::<i16>()
+        .map_while(move |s| s.map_err(|e| eprintln!("lendo {name}: {e}")).ok())
+        .map(|v| v as f32 / i16::MAX as f32)
+        .fuse();
+    let mut start = 0u64;
+    Ok(std::iter::from_fn(move || {
+        let block: Vec<f32> = samples.by_ref().take(RATE as usize / 10).collect();
+        if block.is_empty() {
+            return None;
+        }
+        let chunk = PcmChunk { track, start, samples: block.into() };
+        start += chunk.samples.len() as u64;
+        Some(chunk)
     }))
 }
 
@@ -363,6 +379,36 @@ mod tests {
             assert!((rms(&voice[1000..]) - 0.707).abs() < 0.02, "{rate}: 1 kHz atenuado");
             assert!(rms(&run(12_000.0)[1000..]) < 0.02, "{rate}: 12 kHz vazou (aliasing)");
         }
+    }
+
+    #[test]
+    fn resampler_handles_low_input_rates() {
+        for rate in [8_000, 11_025] {
+            // Em 1 kHz a faixa é mais larga: a interpolação linear atenua tons altos quando a entrada é lenta.
+            for (freq, min, max) in [(500.0, 0.677, 0.737), (1_000.0, 0.62, 0.76)] {
+                let (mut r, mut out) = (Resampler::new(rate), Vec::new());
+                for block in sine(freq, rate, 1.0).chunks(441) {
+                    r.process(block, &mut out);
+                }
+                assert!((out.len() as i64 - RATE as i64).abs() <= 2, "{rate}: {} amostras", out.len());
+                let level = rms(&out[1000..]);
+                assert!(level > min && level < max, "{rate}: {freq} Hz com rms {level}");
+            }
+        }
+    }
+
+    #[test]
+    fn read_wav_streams_blocks() {
+        let dir = std::env::temp_dir().join(format!("copilot-audio-blocos-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bus = Bus::default();
+        let rx = bus.subscribe();
+        bus.publish(PcmChunk { track: Track::Mic, start: 0, samples: sine(440.0, RATE, 0.25).into() });
+        bus.close();
+        record_wav(rx, &dir).unwrap();
+        let got: Vec<(u64, usize)> = read_wav(&dir.join("mic.wav"), Track::Mic).unwrap().map(|c| (c.start, c.samples.len())).collect();
+        assert_eq!(got, [(0, 1600), (1600, 1600), (3200, 800)]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
