@@ -72,13 +72,15 @@ impl Sidecar {
             Err(mpsc::RecvTimeoutError::Disconnected) => bail!("o agente encerrou durante `{method}`"),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 pending.lock().unwrap().remove(&id);
-                // O estado do agente é desconhecido: a próxima chamada sobe outro. Só encerra o
-                // processo que recebeu este pedido; outra chamada pode já ter subido um novo.
+                // Com a trava de `proc` na mão nenhum pedido novo entra em `pending` até a decisão.
                 let mut proc = self.proc.lock().unwrap();
-                if proc.as_ref().is_some_and(|p| Arc::ptr_eq(&p.pending, &pending)) {
+                let same_process = proc.as_ref().is_some_and(|p| Arc::ptr_eq(&p.pending, &pending));
+                let still_pending = pending.lock().unwrap().len();
+                if should_kill(still_pending, same_process) {
                     kill(proc.take());
+                    bail!("o agente não respondeu a tempo (`{method}`) e foi reiniciado");
                 }
-                bail!("o agente não respondeu a tempo (`{method}`) e foi reiniciado");
+                bail!("o agente não respondeu a tempo (`{method}`)");
             }
         };
         *self.last_used.lock().unwrap() = Instant::now();
@@ -177,6 +179,13 @@ fn timeout_for(method: &str) -> Duration {
     })
 }
 
+/// Depois de um estouro de prazo, encerra o agente (a próxima chamada sobe outro) só se ninguém
+/// mais espera resposta dele, para um método menor não derrubar uma extração ou conversa em
+/// andamento, e só se ele ainda é o processo que recebeu o pedido.
+fn should_kill(still_pending: usize, same_process: bool) -> bool {
+    still_pending == 0 && same_process
+}
+
 fn kill(proc: Option<Proc>) {
     if let Some(mut p) = proc {
         let _ = p.child.kill();
@@ -214,5 +223,13 @@ mod tests {
         for (method, secs) in [("hello", 30), ("extract", 600), ("chat.send", 900), ("screen.describe", 90), ("live.suggest", 120), ("chat.refresh", 120)] {
             assert_eq!(timeout_for(method), Duration::from_secs(secs), "{method}");
         }
+    }
+
+    #[test]
+    fn timeout_kills_only_an_idle_and_current_process() {
+        assert!(should_kill(0, true));
+        assert!(!should_kill(1, true), "outro pedido ainda espera resposta");
+        assert!(!should_kill(0, false), "outra chamada já subiu um processo novo");
+        assert!(!should_kill(1, false));
     }
 }
