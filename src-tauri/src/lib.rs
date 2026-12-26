@@ -933,12 +933,10 @@ pub(crate) fn apply_config(app: &AppHandle, mut config: Config) -> Result<Vec<St
     Ok(register_hotkeys(app, &config))
 }
 
+/// Devolve os avisos; erro só quando os ajustes não foram salvos.
 #[tauri::command(async)]
-fn config_set(app: AppHandle, config: Config) -> Cmd<()> {
-    match apply_config(&app, config).map_err(text)? {
-        problems if problems.is_empty() => Ok(()),
-        problems => Err(format!("Ajustes salvos, mas: {}", problems.join("; "))),
-    }
+fn config_set(app: AppHandle, config: Config) -> Cmd<Vec<String>> {
+    apply_config(&app, config).map_err(text)
 }
 
 /// Perguntas do agente ainda sem resposta (confirmações e campos seguros).
