@@ -1237,6 +1237,25 @@ fn register_hotkeys(app: &AppHandle, cfg: &Config) -> Vec<String> {
     problems
 }
 
+/// Uma vez só: dá o marcador às sessões gravadas antes de ele existir; sem isto todas virariam
+/// pendentes e nunca seriam apagadas. Efeito aceito: uma sessão antiga que tinha falhado passa a
+/// contar como tendo nota e é apagada depois do prazo de retenção, contado a partir de agora.
+fn mark_legacy_sessions(sessions: &Path) -> std::io::Result<()> {
+    let done = sessions.join(".migrado");
+    if done.exists() {
+        return Ok(());
+    }
+    // Instalação nova também ganha o `.migrado`: senão a primeira gravação que falhasse seria
+    // tomada por antiga na abertura seguinte.
+    std::fs::create_dir_all(sessions)?;
+    for dir in std::fs::read_dir(sessions)?.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+        if !dir.join(NOTE_MARKER).exists() {
+            std::fs::write(dir.join(NOTE_MARKER), "")?;
+        }
+    }
+    std::fs::write(done, "")
+}
+
 /// Apaga o áudio bruto das sessões cuja nota foi gerada há mais que o prazo de retenção.
 /// Sessão sem nota fica, porque o áudio é tudo o que resta dela. `skip` é a sessão ativa.
 fn purge_old_audio(sessions: &Path, days: u64, skip: Option<&Path>) {
@@ -1309,6 +1328,9 @@ fn setup(app: &AppHandle) -> Result<()> {
             Store::open(&reserve, &data.join("index-reserva.sqlite"))?
         }
     };
+    if let Err(e) = mark_legacy_sessions(&data.join("sessions")) {
+        log(&format!("não consegui marcar as sessões antigas: {e}"));
+    }
     if may_purge {
         purge_old_audio(&data.join("sessions"), cfg.audio_retention_days, None);
     }
@@ -1592,6 +1614,29 @@ mod tests {
         purge_old_audio(&root, 0, None);
         assert!(!noted.exists(), "prazo vencido e nota pronta");
         assert!(pending.exists(), "sem nota, o áudio é tudo o que resta");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_sessions_are_marked_once() {
+        let root = std::env::temp_dir().join(format!("copilot-legacy-{}", std::process::id()));
+        let (a, b, new) = (root.join("20261201-100000"), root.join("20261202-100000"), root.join("20261225-100000"));
+        for dir in [&a, &b] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        mark_legacy_sessions(&root).unwrap();
+        assert!(a.join(NOTE_MARKER).exists() && b.join(NOTE_MARKER).exists());
+
+        std::fs::create_dir_all(&new).unwrap();
+        mark_legacy_sessions(&root).unwrap();
+        assert!(!new.join(NOTE_MARKER).exists(), "sessão nova sem nota é pendente de verdade");
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // Instalação nova: a primeira gravação não é tomada por antiga.
+        mark_legacy_sessions(&root).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        mark_legacy_sessions(&root).unwrap();
+        assert!(!new.join(NOTE_MARKER).exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
