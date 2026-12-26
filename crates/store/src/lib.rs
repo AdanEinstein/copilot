@@ -316,7 +316,8 @@ impl Store {
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS notes(path TEXT PRIMARY KEY, mtime INTEGER, title TEXT, date TEXT, start TEXT);
              CREATE VIRTUAL TABLE IF NOT EXISTS blocks USING fts5(path UNINDEXED, block UNINDEXED, kind UNINDEXED, text, tokenize='unicode61 remove_diacritics 2');
-             CREATE TABLE IF NOT EXISTS items(path TEXT, kind TEXT, text TEXT, owner TEXT, due TEXT, done INTEGER, sources TEXT);",
+             CREATE TABLE IF NOT EXISTS items(path TEXT, kind TEXT, text TEXT, owner TEXT, due TEXT, done INTEGER, sources TEXT);
+             CREATE TABLE IF NOT EXISTS skipped(path TEXT PRIMARY KEY, mtime INTEGER);",
         )?;
         let store = Store { dir: dir.to_owned(), db };
         store.sync()?;
@@ -327,22 +328,27 @@ impl Store {
     pub fn sync(&self) -> Result<usize> {
         let mut on_disk = HashMap::new();
         walk(&self.dir, &self.dir, &mut on_disk)?;
-        let indexed: HashMap<String, i64> =
-            self.db.prepare("SELECT path, mtime FROM notes")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        // Uma transação só: um commit por linha deixava nota longa lenta.
+        let tx = self.db.unchecked_transaction()?;
+        let indexed: HashMap<String, i64> = self
+            .db
+            .prepare("SELECT path, mtime FROM notes UNION ALL SELECT path, mtime FROM skipped")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
         for path in indexed.keys().filter(|p| !on_disk.contains_key(*p)) {
             self.forget(path)?;
         }
         let mut changed = 0;
         for (path, mtime) in on_disk.iter().filter(|(p, m)| indexed.get(*p) != Some(m)) {
-            self.forget(path)?;
-            let md = match std::fs::read_to_string(self.dir.join(path)) {
-                Ok(md) => md,
-                Err(e) => {
-                    eprintln!("notas: pulando {path}: {e}");
-                    continue;
-                }
+            if indexed.contains_key(path) {
+                self.forget(path)?;
+            }
+            let md = std::fs::read_to_string(self.dir.join(path)).map_err(|e| eprintln!("notas: pulando {path}: {e}")).ok();
+            let Some(note) = md.and_then(|md| Note::parse(&md)) else {
+                // Lembra o mtime para não reler o arquivo a cada sincronização.
+                self.db.execute("INSERT OR REPLACE INTO skipped VALUES (?1, ?2)", params![path, mtime])?;
+                continue;
             };
-            let Some(note) = Note::parse(&md) else { continue };
             self.db.execute("INSERT INTO notes VALUES (?1, ?2, ?3, ?4, ?5)", params![path, mtime, note.title, note.date, note.start])?;
             let mut block = self.db.prepare("INSERT INTO blocks VALUES (?1, ?2, ?3, ?4)")?;
             block.execute(params![path, "", "summary", note.summary])?;
@@ -363,11 +369,12 @@ impl Store {
             }
             changed += 1;
         }
+        tx.commit()?;
         Ok(changed)
     }
 
     fn forget(&self, path: &str) -> Result<()> {
-        for table in ["notes", "blocks", "items"] {
+        for table in ["notes", "blocks", "items", "skipped"] {
             self.db.execute(&format!("DELETE FROM {table} WHERE path = ?1"), [path])?;
         }
         Ok(())
