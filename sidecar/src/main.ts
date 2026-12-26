@@ -208,16 +208,17 @@ const memory = createSdkMcpServer({
     ),
     tool(
       "list_items",
-      "Lista tarefas (minhas), pendências (de terceiros), decisões e dúvidas, com filtro por tipo, responsável e prazo. Use para perguntas sobre prazos e entregas.",
+      "Lista tarefas (minhas), pendências (de terceiros), decisões e dúvidas, com filtro por tipo, responsável e prazo. Use para perguntas sobre prazos e entregas. Devolve no máximo `limit` itens (padrão 100); para ver mais, filtre por prazo ou tipo.",
       {
         kind: z.enum(["task", "pending", "decision", "question"]).optional(),
         owner: z.string().optional().describe("trecho do nome do responsável"),
         due_from: z.string().optional().describe("AAAA-MM-DD"),
         due_to: z.string().optional().describe("AAAA-MM-DD"),
         include_done: z.boolean().optional(),
+        limit: z.number().int().min(1).max(200).optional(),
       },
       async (a) => {
-        const rows: Json[] = await callRust("store.items", a);
+        const rows: Json[] = await callRust("store.items", { ...a, limit: a.limit ?? 100 });
         return asText(rows.map((r) => ({ ...r, cite: cite(r.path, r.sources?.length ? `s${r.sources[0]}` : "") })));
       },
     ),
