@@ -224,6 +224,7 @@ O usuário configura o app conversando com você; ele não edita arquivos.
 
 CONECTORES (servidores MCP)
 - Para ligar um sistema (Azure DevOps, Gmail, agenda, Slack...), veja primeiro list_claude_code_connectors: se o servidor já existe no Claude Code desta máquina, proponha um conector com kind "claude-code" e o mesmo name. Para Gmail, Agenda e Drive da conta Claude, proponha claude_connectors: true.
+- Ligar ou desligar claude_connectors reinicia esta conversa: a resposta em curso é interrompida e o histórico se perde. Avise o usuário disso antes de propor e diga para ele mandar uma nova mensagem depois de confirmar.
 - Se não existir, peça ao usuário o comando ou a URL do servidor MCP que ele quer usar; não invente pacotes nem endereços. Proponha o conector (kind "stdio" com command e args, ou "http" com url) acrescentando-o à lista connectors atual. Tokens entram por request_secret e são referenciados pelo nome em env ou headers.
 - Depois de qualquer mudança em conectores, chame connector_status e diga ao usuário o resultado de cada um: conectado e quantas ferramentas, ou o erro.
 - Ferramentas de conector que alteram algo fora do app (criar item, enviar mensagem, editar arquivo) passam por uma confirmação do usuário feita pelo app. Antes de chamar uma, diga em uma frase o que vai fazer. Se ele recusar, não insista nem tente outro caminho.
@@ -252,6 +253,9 @@ class Session {
   readonly q: Query;
   /// A conversa acabou (encerrada pelo app ou porque o processo do agente terminou) e não aceita mais turnos.
   dead = false;
+  /// Modelo em uso e se os conectores da conta Claude entraram na abertura (só o chat preenche).
+  model?: string;
+  claude = false;
 
   /// `onEnd`: quem guarda a sessão tira a própria referência, para ninguém reutilizar uma conversa morta.
   constructor(private onDelta: (text: string) => void, open: (input: AsyncIterable<SDKUserMessage>) => Query, private onEnd: () => void = () => {}) {
@@ -433,6 +437,8 @@ async function openChat(thread: string, model: string | undefined, today: string
       if (chats.get(thread) === session) chats.delete(thread);
     },
   );
+  session.model = model;
+  session.claude = claude;
   return session;
 }
 
@@ -542,13 +548,28 @@ const handlers: Record<string, (p: Json) => Promise<any> | any> = {
     if (typeof p.thread !== "string" || typeof text !== "string" || !text.trim()) throw new Error("chat.send exige thread e text");
     let chat = chats.get(p.thread);
     if (!chat || chat.dead) chats.set(p.thread, (chat = await openChat(p.thread, p.model, p.today ?? new Date().toISOString().slice(0, 10))));
+    if (p.model && p.model !== chat.model) {
+      await chat.q.setModel(p.model);
+      chat.model = p.model;
+    }
     return chat.send(text);
   },
   /// A configuração mudou: troca os conectores na conversa aberta, sem perder o histórico.
+  /// Os conectores da conta Claude só entram na abertura: mudar essa opção reinicia a conversa.
   "chat.refresh": async () => {
-    const { servers } = await externalServers();
-    // A lista substitui a anterior por inteiro: as ferramentas do próprio app vão junto.
-    for (const chat of chats.values()) await chat.q.setMcpServers({ memoria: memory, app: appTools, ...servers });
+    const { servers, claude } = await externalServers();
+    let restarted = false;
+    for (const chat of [...chats.values()]) {
+      if (chat.claude !== claude) {
+        chat.close();
+        restarted = true;
+        continue;
+      }
+      // A lista substitui a anterior por inteiro: as ferramentas do próprio app vão junto.
+      const { errors } = await chat.q.setMcpServers({ memoria: memory, app: appTools, ...servers });
+      for (const [name, error] of Object.entries(errors ?? {})) console.error(`conector ${name} falhou na recarga: ${error}`);
+    }
+    return { restarted };
   },
   "live.warm": (p) => wake(p.model),
   "live.suggest": (p) => liveSession(p.model).send(suggest(p)),
