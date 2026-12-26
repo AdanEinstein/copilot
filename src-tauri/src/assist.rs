@@ -80,7 +80,32 @@ pub fn reply(app: &AppHandle, id: u64, value: Value) -> bool {
 fn show(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
+        Value::Bool(on) => if *on { "ligado" } else { "desligado" }.into(),
         other => other.to_string(),
+    }
+}
+
+/// Nome do campo como aparece na tela de Ajustes; campo sem rótulo mostra a própria chave.
+fn label(key: &str) -> &str {
+    match key {
+        "notes_dir" => "Pasta das notas",
+        "glossary" => "Glossário",
+        "model_quality" => "Modelo das notas e do chat",
+        "model_live" => "Modelo das ações ao vivo",
+        "stt_model" => "Modelo de transcrição",
+        "audio_retention_days" => "Apagar o áudio bruto depois de (dias)",
+        "live_transcription" => "Transcrever durante a reunião",
+        "panel_hidden_from_share" => "Esconder o painel do compartilhamento de tela",
+        "screen_context" => "Usar a tela como contexto",
+        "screen_interval_secs" => "Intervalo entre capturas de tela (segundos)",
+        "hotkey_record" => "Atalho para gravar e parar",
+        "hotkey_suggest" => "Atalho de Sugerir resposta",
+        "hotkey_explain" => "Atalho de Explicar tela",
+        "connectors" => "Conectores",
+        "claude_connectors" => "Usar os conectores do Claude Code",
+        "trusted_tools" => "Ferramentas sempre permitidas",
+        "onboarded" => "Configuração inicial concluída",
+        other => other,
     }
 }
 
@@ -119,21 +144,22 @@ fn diff(old: &Config, new: &Config) -> Vec<String> {
     let (before, after) = (json!(old), json!(new));
     let mut lines = Vec::new();
     for (k, v) in before.as_object().into_iter().flatten().filter(|(k, v)| after[k.as_str()] != **v) {
+        let name = label(k);
         let changes = match k.as_str() {
             "connectors" => diff_connectors(&old.connectors, &new.connectors),
             "glossary" => diff_list(&old.glossary, &new.glossary),
             "trusted_tools" => diff_list(&old.trusted_tools, &new.trusted_tools),
             _ => {
-                lines.push(format!("{k}: {} → {}", show(v), show(&after[k.as_str()])));
+                lines.push(format!("{name}: {} → {}", show(v), show(&after[k.as_str()])));
                 continue;
             }
         };
         if changes.is_empty() {
-            lines.push(format!("{k}: só a ordem ou repetições mudam"));
+            lines.push(format!("{name}: só a ordem ou repetições mudam"));
         } else if k == "connectors" {
             lines.extend(changes);
         } else {
-            lines.push(format!("{k}: {}", changes.join(", ")));
+            lines.push(format!("{name}: {}", changes.join(", ")));
         }
     }
     lines
@@ -211,7 +237,7 @@ fn propose(app: &AppHandle, changes: &Map<String, Value>) -> Result<Value> {
         guard(cfg, &mut next)?;
         Ok(next)
     };
-    change(app, "O copiloto quer alterar a configuração", &build, false)
+    change(app, "O Copiloto quer alterar a configuração", &build, false)
 }
 
 fn undo(app: &AppHandle) -> Result<Value> {
@@ -286,13 +312,22 @@ fn connectors(app: &AppHandle) -> Result<Value> {
 
 // ---------- confirmação de ferramenta externa ----------
 
+/// Linhas do diálogo: conector e ação quando o id tem a forma `mcp__<conector>__<ação>`.
+fn tool_lines(tool: &str, detail: &str) -> Vec<String> {
+    // O nome do conector nunca tem `__` (veja `guard`): o primeiro `__` separa a ação.
+    match tool.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")).filter(|(server, action)| !server.is_empty() && !action.is_empty()) {
+        Some((server, action)) => vec![format!("Conector: {server}"), format!("Ação: {action}"), detail.to_owned()],
+        None => vec![format!("Ferramenta: {tool}"), detail.to_owned()],
+    }
+}
+
 /// Pergunta antes de o agente usar uma ferramenta de conector que pode escrever fora do app.
 fn confirm_tool(app: &AppHandle, tool: &str, detail: &str) -> Result<Value> {
     let st = app.state::<State>();
     if st.cfg.lock().unwrap().trusted_tools.iter().any(|t| t == tool) {
         return Ok(json!({ "allowed": true }));
     }
-    let answer = ask(app, json!({ "kind": "confirm", "title": format!("O copiloto quer usar {tool}"), "lines": [detail], "allow_always": true }))?;
+    let answer = ask(app, json!({ "kind": "confirm", "title": "O Copiloto quer usar uma ferramenta externa", "lines": tool_lines(tool, detail), "allow_always": true }))?;
     if answer == "always" {
         let mut cfg = st.cfg.lock().unwrap().clone();
         cfg.trusted_tools.push(tool.to_owned());
@@ -365,10 +400,33 @@ mod tests {
     fn diff_lists_show_additions_and_removals() {
         let old = Config { glossary: vec!["fica".into(), "sai".into()], ..Default::default() };
         let new = Config { glossary: vec!["fica".into(), "novo1".into(), "novo2".into()], ..Default::default() };
-        assert_eq!(diff(&old, &new), ["glossary: + novo1, + novo2, − sai"]);
+        assert_eq!(diff(&old, &new), ["Glossário: + novo1, + novo2, − sai"]);
         let reordered = Config { glossary: vec!["sai".into(), "fica".into()], ..Default::default() };
-        assert_eq!(diff(&old, &reordered).len(), 1, "mudança só de ordem também aparece");
+        assert_eq!(diff(&old, &reordered), ["Glossário: só a ordem ou repetições mudam"], "mudança só de ordem também aparece");
         assert!(diff(&old, &old).is_empty());
+    }
+
+    #[test]
+    fn diff_uses_settings_labels() {
+        let old = Config { notes_dir: "/a".into(), ..Default::default() };
+        let new = Config { notes_dir: "/b".into(), screen_context: true, live_transcription: false, audio_retention_days: 30, ..Default::default() };
+        let mut lines = diff(&old, &new);
+        lines.sort();
+        assert_eq!(lines, ["Apagar o áudio bruto depois de (dias): 7 → 30", "Pasta das notas: /a → /b", "Transcrever durante a reunião: ligado → desligado", "Usar a tela como contexto: desligado → ligado"]);
+        // Campo novo na configuração tem que ganhar rótulo; chave desconhecida aparece como veio.
+        for key in json!(Config::default()).as_object().unwrap().keys() {
+            assert_ne!(label(key), key, "falta o rótulo de {key}");
+        }
+        assert_eq!(label("campo_novo"), "campo_novo");
+    }
+
+    #[test]
+    fn tool_lines_split_connector_and_action() {
+        assert_eq!(tool_lines("mcp__jira__create_ticket", "Criar PROJ-1"), ["Conector: jira", "Ação: create_ticket", "Criar PROJ-1"]);
+        assert_eq!(tool_lines("mcp__azure-devops_1__wit__update", "x"), ["Conector: azure-devops_1", "Ação: wit__update", "x"]);
+        for raw in ["Bash", "mcp__solto", "mcp____x"] {
+            assert_eq!(tool_lines(raw, "x"), [format!("Ferramenta: {raw}"), "x".into()]);
+        }
     }
 
     #[test]

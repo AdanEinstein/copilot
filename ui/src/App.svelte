@@ -1,4 +1,4 @@
-<!-- Janela principal: gravação, notas e chat. -->
+<!-- Janela principal: gravação, notas, busca e chat. -->
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
@@ -12,6 +12,7 @@
   type Screen = { secs: number; text: string };
   type Note = { title: string; date: string; start: string; duration_min: number; summary: string; items: Item[]; lines: Line[]; actions?: Action[]; screens?: Screen[] };
   type Meta = { path: string; date: string; start: string; title: string };
+  type Hit = { path: string; block: number | null; date: string; title: string; text: string }; // block: fala de origem, quando o trecho é uma fala
   type Pending = { name: string; started: string; minutes: number }; // started: AAAA-MM-DD HH:MM
   type Config = { notes_dir: string; model_quality: string; model_live: string; stt_model: string; glossary: string[]; audio_retention_days: number; live_transcription: boolean; hotkey_record: string; hotkey_suggest: string; hotkey_explain: string; panel_hidden_from_share: boolean; screen_context: boolean; screen_interval_secs: number; connectors: unknown[]; claude_connectors: boolean; trusted_tools: string[]; onboarded: boolean };
   /// Pergunta do agente que só o usuário responde: confirmação ou campo seguro.
@@ -24,15 +25,24 @@
     ["pending", "Pendências de terceiros"],
     ["question", "Dúvidas em aberto"],
   ] as const;
+  const CHECKABLE = ["task", "pending"]; // os tipos que a nota grava com caixa
   const LABEL: Record<string, string> = {
     idle: "Pronto",
     recording: "Gravando",
-    paused: "Pausado",
-    transcribing: "Transcrevendo…",
-    extracting: "Extraindo resumo e tarefas…",
+    paused: "Em pausa",
+    transcribing: "Gerando a nota: transcrevendo…",
+    extracting: "Gerando a nota: resumo e tarefas…",
     discarding: "Descartando…",
     error: "Erro",
   };
+  const LEVELS = [
+    ["Eu", "Nível do microfone (Eu)"],
+    ["Outros", "Nível do áudio do sistema (Outros)"],
+  ];
+  const STT = ["parakeet", "whisper-small", "whisper-turbo"]; // os nomes que o núcleo aceita
+  const MODELS = ["claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"]; // sugestões: o campo aceita outro nome
+  const EXAMPLES = ["O que preciso entregar esta semana?", "O que ficou decidido sobre o deploy?"];
+  const ARM_MS = 10000; // quanto uma confirmação fica armada
 
   let status = $state<Status>({ state: "idle", message: null, note: null });
   let levels = $state([0, 0]);
@@ -41,29 +51,42 @@
   let unreadable = $state(false); // a pasta das notas não abriu: diferente de vazia
   let current = $state<{ path: string; note: Note } | null>(null);
   let highlight = $state<number | null>(null);
+  let origin = $state<{ path: string; title: string; top: number } | null>(null); // de onde o salto da citação saiu
+  let article = $state<HTMLElement>();
+  let query = $state("");
+  let hits = $state<Hit[] | null>(null); // null: sem busca em curso
   let chat = $state<Message[]>([]);
   let messages = $state<HTMLElement>();
+  let chatOpen = $state<boolean | null>(null); // null: o Copiloto segue a largura da janela
+  let innerWidth = $state(1180);
   let draft = $state("");
   let busy = $state(false);
   let config = $state<Config | null>(null);
   let glossary = $state("");
+  let hotkey = $state(""); // atalho de gravar, para mostrar nos botões
   let error = $state("");
   let notice = $state(""); // aviso que não é erro; some no próximo comando ou status
   let asks = $state<Ask[]>([]);
   let secret = $state("");
+  let reveal = $state(false); // mostra o segredo digitado
   let importing = $state("");
-  let discarding = $state(false);
   let pending = $state<Pending[]>([]);
-  let deleting = $state(""); // gravação sem nota com "Apagar" armado
+  let armed = $state(""); // confirmação armada: "discard", "replace" ou "delete:<gravação>"
   let starting = $state(false);
   let sending = $state(false); // importação em andamento
-  let replacing = $state(false); // "Extrair de novo" esperando a confirmação
-  let reextracting = $state(""); // caminho da nota sendo extraída de novo
+  let reextracting = $state(""); // caminho da nota sendo gerada de novo
+  let back = ""; // controle que recebe o foco quando a barra troca de estado
 
   const recording = $derived(status.state === "recording" || status.state === "paused");
   const working = $derived(["transcribing", "extracting", "discarding"].includes(status.state));
+  const chatVisible = $derived(chatOpen ?? innerWidth >= 1000);
   const clock = (s: number) => [s / 3600, (s / 60) % 60, s % 60].map((n) => String(Math.floor(n)).padStart(2, "0")).join(":");
+  /// Horário de uma fala: mm:ss em reunião de menos de uma hora.
+  const stamp = (s: number, long: boolean) => (long ? clock(s) : clock(s).slice(3));
   const day = (iso: string) => iso.split("-").reverse().join("/");
+  const source = (path: string) => path.replace(/^.*\//, "").replace(/\.md$/, "");
+  const calm = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const focus = (el: HTMLElement) => el.focus();
 
   /// Roda um comando do núcleo e mostra o erro em vez de engolir.
   async function run<T>(cmd: string, args?: Record<string, unknown>): Promise<T | undefined> {
@@ -82,8 +105,9 @@
     if (typeof s.elapsed_secs === "number") elapsed = s.elapsed_secs;
   }
 
+  /// Roda sozinha a cada status: fora do `run`, para não apagar um erro que o usuário ainda não leu.
   async function refresh() {
-    const list = await run<Meta[]>("notes_list");
+    const list = await invoke<Meta[]>("notes_list").catch(() => undefined);
     unreadable = !list;
     notes = list ?? [];
   }
@@ -94,27 +118,73 @@
   }
 
   async function deleteSession(name: string) {
-    deleting = "";
+    armed = "";
     await run("session_delete", { name });
     await refreshPending();
   }
 
+  /// Abre a nota. Com `block` é o salto da citação: rola até a fala, acende o trecho e guarda de onde saiu.
   async function open(path: string, block?: number) {
     const note = await run<Note>("note_get", { path });
     if (!note) return;
-    if (current?.path !== path) replacing = false;
+    const from = current && block !== undefined ? { path: current.path, title: current.note.title, top: article?.scrollTop ?? 0 } : null;
+    const swapped = current?.path !== path;
+    if (swapped && armed === "replace") armed = "";
     current = { path, note };
-    const missing = block !== undefined && !note.lines.some((l) => l.id === block);
-    highlight = missing ? null : (block ?? null);
-    if (missing) error = "O trecho citado não existe nesta nota.";
+    highlight = null; // apaga antes de acender: o mesmo trecho pisca de novo
     await tick();
-    if (highlight !== null) document.getElementById(`s${block}`)?.scrollIntoView({ block: "center", behavior: "smooth" });
+    const missing = block !== undefined && !note.lines.some((l) => l.id === block);
+    if (missing) error = "O trecho citado não existe nesta nota.";
+    origin = missing ? null : from;
+    if (block !== undefined && !missing) {
+      highlight = block;
+      await tick();
+      document.getElementById(`s${block}`)?.scrollIntoView({ block: "center", behavior: calm() ? "auto" : "smooth" });
+    } else if (swapped) article?.scrollTo(0, 0);
   }
 
+  async function goBack() {
+    const from = origin;
+    if (!from) return;
+    await open(from.path);
+    article?.scrollTo(0, from.top);
+  }
+
+  /// O foco segue a barra: quem gravou pelo teclado cai em "Pausar", não no vazio.
   async function record() {
     starting = true;
+    back = "rec";
     await run("record_start");
     starting = false;
+  }
+
+  function leave(cmd: string) {
+    armed = "";
+    back = "idle";
+    run(cmd);
+  }
+
+  /// Recebe o foco se a barra acabou de trocar para o estado `id`. Botão desabilitado deixa para o próximo.
+  const returns = (id: string) => (el: HTMLElement) => {
+    if (back !== id || (el as HTMLButtonElement).disabled) return;
+    back = "";
+    el.focus();
+  };
+
+  /// Desarma a confirmação. Se o foco estava nela, volta para o botão que a armou.
+  async function disarm() {
+    const was = armed;
+    const inside = !!document.activeElement?.closest("[data-armed]");
+    armed = "";
+    await tick();
+    if (inside) document.querySelector<HTMLElement>(`[data-trigger="${CSS.escape(was)}"]`)?.focus();
+  }
+
+  async function pick() {
+    const path = await run<string | null>("import_pick");
+    if (!path) return;
+    importing = path;
+    await importFile();
   }
 
   async function importFile() {
@@ -126,7 +196,7 @@
   }
 
   async function reextract(path: string) {
-    replacing = false;
+    armed = "";
     reextracting = path;
     const renamed = await run<string>("note_reextract", { path });
     reextracting = "";
@@ -135,62 +205,121 @@
     if (current?.path === path) await open(renamed); // o usuário pode ter ido para outra nota
   }
 
+  /// Marca a tarefa no arquivo da nota. Se não gravar, a caixa volta ao que estava.
+  async function check(path: string, index: number, box: HTMLInputElement) {
+    const note = await run<Note>("item_set_done", { path, index, done: box.checked });
+    if (!note) box.checked = !box.checked;
+    else if (current?.path === path) current.note = note;
+  }
+
   const KINDS: Record<string, string> = { briefing: "Briefing de hoje", onboarding: "Configuração inicial" };
 
-  /// Envia a pergunta digitada ou um pedido pronto (`kind`: briefing, onboarding).
-  async function send(kind?: string) {
-    const text = kind ? KINDS[kind] : draft.trim();
+  /// Envia a pergunta digitada, um exemplo (`preset`) ou um pedido pronto (`kind`: briefing, onboarding).
+  async function send(kind?: string, preset?: string) {
+    const text = kind ? KINDS[kind] : (preset ?? draft.trim());
     if (!text || busy) return;
-    if (!kind) draft = "";
+    if (!kind && !preset) draft = "";
     busy = true;
-    chat.push({ role: "user", text }, { role: "assistant", text: "" });
+    // No primeiro uso quem abre a conversa é o Copiloto: o usuário não escreveu nada.
+    if (kind !== "onboarding") chat.push({ role: "user", text });
+    chat.push({ role: "assistant", text: "" });
     const reply = await run<{ text: string; ttft_ms: number | null; duration_ms: number }>("chat_send", { text, kind: kind ?? null });
     const last = chat[chat.length - 1];
     if (reply) {
       last.text = reply.text;
       if (import.meta.env.DEV) last.meta = `primeiro token ${reply.ttft_ms ?? "?"} ms · total ${reply.duration_ms} ms`;
-    } else last.text = last.text ? `${last.text}\n(resposta interrompida)` : "Não consegui responder agora.";
+    } else if (last.text) last.text += "\n(resposta interrompida)";
+    else {
+      // Nada chegou: a pergunta volta para o campo, pronta para repetir.
+      const restored = !kind && !draft;
+      if (restored) draft = text;
+      last.text = restored ? "Não consegui responder agora. A pergunta voltou para o campo." : "Não consegui responder agora.";
+    }
     busy = false;
+  }
+
+  /// Enter envia; Shift+Enter quebra a linha.
+  function enter(e: KeyboardEvent) {
+    if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
+    e.preventDefault();
+    send();
   }
 
   /// Responde à pergunta do agente. O segredo vai direto ao núcleo; não entra no chat.
   async function answer(value: boolean | string) {
     const ask = asks.shift();
     secret = "";
+    reveal = false;
     if (ask) await run("ask_reply", { id: ask.id, value });
   }
 
-  const focus = (el: HTMLElement) => el.focus();
+  /// Diálogo modal nativo: prende o foco e deixa o fundo inerte.
+  /// `shut` só roda se o navegador fechar o diálogo por conta própria.
+  const modal = (shut: () => void) => (el: HTMLDialogElement) => {
+    // Quem tinha o foco o recebe de volta. O navegador só devolve sozinho se o diálogo
+    // fechar ainda na página, e aqui ele sai da página junto com o estado.
+    const opener = document.activeElement as HTMLElement | null;
+    let ours = false;
+    el.addEventListener("close", () => ours || shut());
+    el.showModal();
+    return () => {
+      ours = true;
+      el.close();
+      tick().then(() => opener?.isConnected && opener.focus());
+    };
+  };
 
-  /// Esc fecha só o diálogo de cima; tecla segurada não fecha os dois.
+  /// Esc fecha só a camada de cima: pergunta, Ajustes, confirmação armada, destaque. Tecla segurada não fecha duas.
   function escape(e: KeyboardEvent) {
-    if (e.key !== "Escape" || e.repeat || e.isComposing) return;
+    if (e.key !== "Escape") return;
+    if (asks.length || config) e.preventDefault(); // quem fecha o diálogo é esta função, não o navegador
+    if (e.repeat || e.isComposing) return;
     if (asks.length) answer(false);
-    else config = null;
+    else if (config) config = null;
+    else if (armed) disarm();
+    else highlight = origin = null;
   }
 
   async function saveConfig() {
     if (!config) return;
     config.glossary = glossary.split(",").map((s) => s.trim()).filter(Boolean);
+    const saved = config.hotkey_record;
     const warnings = await run<string[]>("config_set", { config });
     if (error) return; // mantém o formulário aberto com o erro visível
     config = null;
+    hotkey = saved;
     await refresh();
     if (warnings?.length) notice = `Ajustes salvos. Aviso: ${warnings.join("; ")}`;
   }
 
-  // A confirmação de descarte não sobrevive à gravação nem fica armada esquecida.
+  // A confirmação de descarte não sobrevive à gravação, e nenhuma fica armada esquecida.
   $effect(() => {
-    if (!recording) discarding = false;
+    if (!recording && armed === "discard") armed = "";
   });
   $effect(() => {
-    if (!discarding) return;
-    const timer = setTimeout(() => (discarding = false), 5000);
+    if (!armed) return;
+    const timer = setTimeout(disarm, ARM_MS);
     return () => clearTimeout(timer);
   });
+
+  // O aviso de "gerando a nota" segura o foco de quem parou pelo teclado. Antes de ele sair da tela
+  // (`pre`: o DOM ainda não mudou), o foco é prometido ao botão de gravar.
+  $effect.pre(() => {
+    if (working || !document.activeElement?.classList.contains("working")) return;
+    tick().then(() => document.querySelector<HTMLElement>("button.record")?.focus());
+  });
+
+  // Busca nas notas enquanto digita; resposta de uma consulta antiga não substitui a atual.
   $effect(() => {
-    if (!deleting) return;
-    const timer = setTimeout(() => (deleting = ""), 5000);
+    const q = query.trim();
+    if (!q) {
+      hits = null;
+      return;
+    }
+    const timer = setTimeout(async () => {
+      const found = await invoke<Hit[]>("notes_search", { query: q }).catch((e) => ((error = String(e)), []));
+      if (q === query.trim()) hits = found;
+    }, 200);
     return () => clearTimeout(timer);
   });
 
@@ -210,6 +339,7 @@
         if (note) {
           await refresh();
           await open(note);
+          if (current?.path === note) notice = `Nota pronta: ${current.note.title}`;
         }
       }),
       listen<number[]>("levels", (e) => (levels = e.payload)),
@@ -217,7 +347,7 @@
       listen<{ id: number }>("ask-expired", (e) => {
         if (asks[0]?.id === e.payload.id) secret = "";
         asks = asks.filter((a) => a.id !== e.payload.id);
-        error = "A pergunta do copiloto expirou sem resposta. Peça de novo no chat.";
+        error = "A pergunta do Copiloto expirou sem resposta. Peça de novo no chat.";
       }),
       // Citação clicada no painel flutuante.
       listen<{ path: string; block: number | null }>("open-note", (e) => open(e.payload.path, e.payload.block ?? undefined)),
@@ -228,9 +358,14 @@
     ];
     run<Status>("status").then((s) => s && applyStatus(s));
     run<Ask[]>("asks_pending").then((pending) => pending?.forEach((a) => asks.some((x) => x.id === a.id) || asks.push(a)));
-    // Primeiro uso: o copiloto conduz a configuração pelo chat.
     run<Config>("config_get").then((c) => {
-      if (c && !c.onboarded) send("onboarding");
+      if (!c) return;
+      hotkey = c.hotkey_record;
+      // Primeiro uso: o Copiloto conduz a configuração pelo chat, que precisa estar à vista.
+      if (!c.onboarded) {
+        chatOpen = true;
+        send("onboarding");
+      }
     });
     refresh();
     refreshPending();
@@ -245,172 +380,220 @@
   });
 </script>
 
-<svelte:window onkeydown={escape} />
+<svelte:window onkeydown={escape} bind:innerWidth />
 
-<!-- Texto do agente: negrito e citações clicáveis, sem HTML cru. -->
+<!-- Texto do agente: negrito e citações clicáveis, sem HTML cru. Numa linha só: espaço do template viraria espaço antes da pontuação. -->
 {#snippet rich(text: string)}
-  {#each parts(text) as p}
-    {#if p.cite}
-      {const c = $derived(p.cite)}
-      <button class="cite" title="Abrir o trecho de origem" onclick={() => open(c.path, c.block)}>↗ origem</button>
-    {:else if p.bold}<strong>{p.bold}</strong>{:else}{p.text}{/if}
-  {/each}
+  {#each parts(text) as p}{#if p.cite}{const c = $derived(p.cite)}<button class="cite" aria-label="Abrir a origem em {source(c.path)}" title={source(c.path)} onclick={() => open(c.path, c.block)}>origem</button>{:else if p.bold}<strong>{p.bold}</strong>{:else}{p.text}{/if}{/each}
 {/snippet}
 
-<header>
+<!-- Confirmação em dois cliques, sem diálogo nativo da webview.
+     "Manter" ocupa o lugar do gatilho: um duplo clique não apaga nada. -->
+{#snippet confirm(label: string, act: () => void, off = false, small = false)}
+  <span class="armed" data-armed>
+    <button class={["keep", { small }]} onclick={disarm} {@attach focus}>Manter</button>
+    <button class={["danger", { small }]} disabled={off} onclick={act}>{label}</button>
+  </span>
+{/snippet}
+
+<header class={{ deciding: armed === "discard" }}>
   {#if recording}
-    <span class={["dot", { paused: status.state === "paused" }]}></span>
-    <span>{LABEL[status.state]}</span>
-    <strong class="timer">{clock(elapsed)}</strong>
-    <div class="levels" title="Nível do microfone e do áudio do sistema">
-      {#each ["Eu", "Outros"] as who, i}
-        <span>{who}</span>
-        <meter value={Math.min(1, levels[i] * 8)}></meter>
+    {const paused = $derived(status.state === "paused")}
+    <span class={["dot", paused ? "paused" : "live"]} aria-hidden="true"></span>
+    <strong>{LABEL[status.state]}</strong>
+    <span class="timer">{clock(elapsed)}</span>
+    <div class="levels">
+      {#each LEVELS as [who, label], i}
+        <div class="level"><span aria-hidden="true">{who}</span><meter aria-label={label} title={label} value={Math.min(1, levels[i] * 8)}></meter></div>
       {/each}
     </div>
-    <button onclick={() => run("record_pause", { paused: status.state !== "paused" })}>{status.state === "paused" ? "Retomar" : "Pausar"}</button>
-    <button class="primary" onclick={() => run("record_stop")}>Parar e gerar nota</button>
-    {#if discarding}
-      <!-- Confirmação em dois cliques, sem depender de diálogo nativo da webview.
-           "Manter" ocupa o lugar de "Descartar": um duplo clique não apaga nada. -->
-      <button class="keep" onclick={() => (discarding = false)}>Manter</button>
-      <button
-        class="danger"
-        onclick={() => {
-          discarding = false;
-          run("record_discard");
-        }}>Apagar o áudio</button>
+    <!-- Em pausa, a ação que importa é voltar a gravar. -->
+    <button class={{ primary: paused }} {@attach returns("rec")} onclick={() => run("record_pause", { paused: !paused })}>{paused ? "Retomar" : "Pausar"}</button>
+    <button class={{ primary: !paused }} title={hotkey && `Atalho: ${hotkey}`} onclick={() => leave("record_stop")}>Parar e gerar nota</button>
+    {#if armed === "discard"}
+      {@render confirm("Apagar o áudio", () => leave("record_discard"))}
     {:else}
-      <button class="danger" onclick={() => (discarding = true)}>Descartar</button>
+      <button class="danger" data-trigger="discard" onclick={() => (armed = "discard")}>Descartar</button>
     {/if}
   {:else}
-    <button class="record" disabled={working || starting} onclick={record}>{starting ? "Iniciando…" : "● Gravar reunião"}</button>
-    <span class={["state", { error: status.state === "error" }]}>{LABEL[status.state] ?? status.state}</span>
+    <button class="record" disabled={working || starting} title={hotkey && `Atalho: ${hotkey}`} {@attach returns("idle")} onclick={record}><span class="dot" aria-hidden="true"></span>{starting ? "Iniciando…" : "Gravar reunião"}</button>
+    {#if working}
+      <span class="working" tabindex="-1" {@attach returns("idle")}><progress aria-hidden="true"></progress>{LABEL[status.state]}</span>
+    {:else}
+      <span class={["state", { error: status.state === "error" }]}>{LABEL[status.state] ?? status.state}</span>
+    {/if}
   {/if}
   <span class="grow"></span>
+  <button class="aux" aria-expanded={chatVisible} aria-controls="copilot" onclick={() => (chatOpen = !chatVisible)}>Copiloto</button>
   <button
+    class="aux"
     onclick={async () => {
       config = (await run<Config>("config_get")) ?? null;
       glossary = config?.glossary.join(", ") ?? "";
     }}>Ajustes</button>
 </header>
 
+<!-- O estado da gravação, para leitor de tela: a barra troca de conteúdo sem avisar. -->
+<p class="sr-only" role="status">{LABEL[status.state] ?? status.state}</p>
+
 {#if error || notice || status.message}
-  <p class={["banner", { error: !!error || (!notice && status.state === "error") }]}>{error || notice || status.message}</p>
+  {const bad = $derived(!!error || (!notice && status.state === "error"))}
+  <p class={["banner", { error: bad }]} role={bad ? "alert" : "status"}>
+    <span>{#if bad}<strong>Erro:</strong> {/if}{error || notice || status.message}</span>
+    {#if error || notice}<button class="small" onclick={() => (error = notice = "")}>Fechar</button>{/if}
+  </p>
 {/if}
 
-<main>
-  <nav>
-    <h2>Reuniões</h2>
-    {#each notes as n (n.path)}
-      <button class={{ active: current?.path === n.path }} onclick={() => open(n.path)}>
-        <small>{day(n.date)} · {n.start}</small>
-        {n.title}
-      </button>
+<main class={{ chat: chatVisible }}>
+  <nav aria-label="Reuniões">
+    <input class="search" type="search" bind:value={query} placeholder="Buscar nas reuniões" aria-label="Buscar nas reuniões" />
+    {#if hits}
+      <h2>Resultados</h2>
+      <ul>
+        {#each hits as h}
+          <li>
+            <button class="row" onclick={() => open(h.path, h.block ?? undefined)}><small>{day(h.date)} · {h.title}</small>{h.text}</button>
+          </li>
+        {:else}
+          <li class="empty">Nada encontrado para “{query.trim()}”.</li>
+        {/each}
+      </ul>
     {:else}
-      <p class="empty">{unreadable ? "Não consegui ler a pasta das notas. Confira o caminho em Ajustes." : "Nenhuma nota ainda. Grave uma reunião para começar."}</p>
-    {/each}
-    {#if pending.length}
-      <h2>Gravações sem nota</h2>
-      {#each pending as p (p.name)}
-        <div class="pending">
-          <small>{day(p.started.slice(0, 10))} · {p.started.slice(11)} · {p.minutes} min</small>
-          <button disabled={recording || working} onclick={() => run("session_reprocess", { name: p.name })}>Gerar nota</button>
-          {#if deleting === p.name}
-            <button class="keep" onclick={() => (deleting = "")}>Manter</button>
-            <button class="danger" disabled={working} onclick={() => deleteSession(p.name)}>Apagar o áudio</button>
-          {:else}
-            <button class="danger" disabled={working} onclick={() => (deleting = p.name)}>Apagar</button>
-          {/if}
-        </div>
-      {/each}
+      <h2>Reuniões</h2>
+      <ul>
+        {#each notes as n (n.path)}
+          <li>
+            <button class="row" aria-current={current?.path === n.path ? "true" : undefined} onclick={() => open(n.path)}><small>{day(n.date)} · {n.start}</small>{n.title}</button>
+          </li>
+        {:else}
+          <li class="empty">{unreadable ? "Não consegui ler a pasta das notas. Confira o caminho em Ajustes." : "Nenhuma nota ainda. Grave uma reunião para começar."}</li>
+        {/each}
+      </ul>
+      {#if pending.length}
+        <h2>Gravações sem nota</h2>
+        {#each pending as p (p.name)}
+          <div class="pending">
+            <small>{day(p.started.slice(0, 10))} · {p.started.slice(11)} · {p.minutes} min</small>
+            <button class="small" disabled={recording || working} onclick={() => run("session_reprocess", { name: p.name })}>Gerar nota</button>
+            {#if armed === `delete:${p.name}`}
+              {@render confirm("Apagar o áudio", () => deleteSession(p.name), working, true)}
+            {:else}
+              <button class="small danger" disabled={working} data-trigger="delete:{p.name}" onclick={() => (armed = `delete:${p.name}`)}>Apagar</button>
+            {/if}
+          </div>
+        {/each}
+      {/if}
+      <form
+        class="import"
+        onsubmit={(e) => {
+          e.preventDefault();
+          importFile();
+        }}
+      >
+        <h2>Importar gravação</h2>
+        <button type="button" disabled={recording || working || sending} onclick={pick}>Escolher arquivo…</button>
+        <input bind:value={importing} placeholder="ou cole o caminho do arquivo" aria-label="Caminho do arquivo de áudio ou vídeo" />
+        {#if importing.trim()}<button disabled={recording || working || sending}>Importar</button>{/if}
+      </form>
     {/if}
-    <form
-      class="import"
-      onsubmit={(e) => {
-        e.preventDefault();
-        importFile();
-      }}
-    >
-      <label>Importar gravação (caminho do arquivo de áudio ou vídeo)<input bind:value={importing} placeholder="/caminho/reuniao.mp4" /></label>
-      <button disabled={!importing.trim() || recording || working || sending}>Importar</button>
-    </form>
   </nav>
 
-  <article>
+  <!-- O destaque do salto apaga sozinho; o fim da animação sobe das falas até aqui. -->
+  <article bind:this={article} onanimationend={() => (highlight = null)}>
+    {#if origin}
+      <button class="back small" onclick={goBack}>{origin.path === current?.path ? "Voltar ao ponto anterior" : `Voltar para “${origin.title}”`}</button>
+    {/if}
     {#if current}
       {const note = $derived(current.note)}
       {const path = $derived(current.path)}
+      {const long = $derived(note.duration_min >= 60)}
       <h1>{note.title}</h1>
-      <p class="meta">
-        {day(note.date)} · {note.start} · {note.duration_min} min
-        <button onclick={() => run("note_open", { path, obsidian: true })}>Abrir no Obsidian</button>
-        <button onclick={() => run("note_open", { path, obsidian: false })}>Abrir arquivo</button>
-        {#if replacing}
-          Substitui o resumo e os itens. Seções que você escreveu à mão no arquivo são removidas; uma cópia fica guardada.
-          <button onclick={() => (replacing = false)}>Cancelar</button>
-          <button class="danger" disabled={working || !!reextracting} onclick={() => reextract(path)}>Substituir</button>
-        {:else}
-          <button disabled={working || !!reextracting} onclick={() => (replacing = true)}>{reextracting === path ? "Extraindo…" : "Extrair de novo"}</button>
-        {/if}
-      </p>
+      <p class="meta">{day(note.date)} · {note.start} · {note.duration_min} min</p>
+      <div class="actions">
+        <button class="small" onclick={() => run("note_open", { path, obsidian: true })}>Abrir no Obsidian</button>
+        <button class="small" onclick={() => run("note_open", { path, obsidian: false })}>Abrir arquivo</button>
+        <button class="small" data-trigger="replace" disabled={working || !!reextracting || armed === "replace"} onclick={() => (armed = "replace")}>{reextracting === path ? "Gerando…" : "Gerar de novo"}</button>
+      </div>
+      {#if armed === "replace"}
+        <div class="confirm">
+          <p>Gerar de novo substitui o resumo e os itens. Seções que você escreveu à mão no arquivo são removidas; uma cópia fica guardada.</p>
+          {@render confirm("Substituir", () => reextract(path), working || !!reextracting, true)}
+        </div>
+      {/if}
       {#if note.summary}
         <h2>Resumo</h2>
         <p>{note.summary}</p>
       {/if}
       {#each SECTIONS as [kind, title]}
-        {const items = $derived(note.items.filter((i) => i.kind === kind))}
+        {const items = $derived(note.items.map((item, index) => ({ item, index })).filter((x) => x.item.kind === kind))}
+        {const checkable = $derived(CHECKABLE.includes(kind))}
         {#if items.length}
           <h2>{title}</h2>
-          <ul>
-            {#each items as item}
+          <ul class={{ checks: checkable }}>
+            {#each items as { item, index }}
               <li class={{ done: item.done }}>
-                {item.text}
-                {#if item.owner}<span class="tag">@{item.owner}</span>{/if}
-                {#if item.due}<span class="tag due">📅 {day(item.due)}</span>{/if}
-                {#each item.sources as s}
-                  <button class="cite" title="Ver a fala de origem" onclick={() => open(path, s)}>{clock(note.lines.find((l) => l.id === s)?.secs ?? 0)}</button>
-                {/each}
+                {#if checkable}<input type="checkbox" checked={item.done} aria-label={item.text} onchange={(e) => check(path, index, e.currentTarget)} />{/if}
+                <span>
+                  <span class="text">{item.text}</span>
+                  {#if item.owner}<span class="tag">{item.owner}</span>{/if}
+                  {#if item.due}<span class="tag">até {day(item.due)}</span>{/if}
+                  {#each item.sources as s}
+                    {const at = $derived(stamp(note.lines.find((l) => l.id === s)?.secs ?? 0, long))}
+                    <button class="cite" aria-label="Ver a fala de origem em {at}" title="Ver a fala de origem" onclick={() => open(path, s)}>{at}</button>
+                  {/each}
+                </span>
               </li>
             {/each}
           </ul>
         {/if}
       {/each}
       {#if note.actions?.length}
-        <h2>Ações do copiloto</h2>
+        <h2>Ações do Copiloto</h2>
         {#each note.actions as a}
-          <p class="line agent"><time>{clock(a.secs)}</time> <strong>{a.kind}</strong> {@render rich(a.text)}</p>
+          <p class="line agent"><time>{stamp(a.secs, long)}</time> <strong>{a.kind}</strong> {@render rich(a.text)}</p>
         {/each}
       {/if}
       {#if note.screens?.length}
-        <h2>Tela</h2>
+        <h2>Contexto de tela</h2>
         {#each note.screens as s}
-          <p class="line"><time>{clock(s.secs)}</time> {s.text}</p>
+          <p class="line"><time>{stamp(s.secs, long)}</time> {s.text}</p>
         {/each}
       {/if}
       <h2>Transcrição</h2>
       {#each note.lines as line (line.id)}
         <p class={["line", { hit: highlight === line.id }]} id="s{line.id}">
-          <time>{clock(line.secs)}</time> <strong class={{ me: line.speaker === "Eu" }}>{line.speaker}</strong>
+          <time>{stamp(line.secs, long)}</time> <strong class={{ me: line.speaker === "Eu" }}>{line.speaker}</strong>
           {line.text}
         </p>
       {/each}
+    {:else if notes.length}
+      <h1>Nenhuma reunião aberta</h1>
+      <p class="empty">Escolha uma reunião na lista ou pergunte ao Copiloto.</p>
     {:else}
-      <p class="empty">Escolha uma reunião à esquerda, ou pergunte algo ao copiloto à direita.</p>
+      <h1>Comece por uma gravação</h1>
+      <ol>
+        <li><strong>Grave a reunião.</strong> Use “Gravar reunião”{hotkey ? ` ou ${hotkey}` : ""}. O app ouve o microfone e o áudio do sistema.</li>
+        <li><strong>Pare e receba a nota.</strong> Resumo, decisões, tarefas e a transcrição, em Markdown na sua pasta.</li>
+        <li><strong>Pergunte ao Copiloto.</strong> Cada resposta aponta a fala de origem.</li>
+      </ol>
+      <p class="empty">O áudio fica neste computador: a transcrição é feita aqui.</p>
     {/if}
   </article>
 
-  <aside>
-    <h2>Copiloto <button class="mini" disabled={busy} onclick={() => send("briefing")}>Briefing de hoje</button></h2>
-    <div class="messages" bind:this={messages}>
+  <aside id="copilot" aria-label="Copiloto" hidden={!chatVisible}>
+    <div class="head">
+      <h2>Copiloto</h2>
+      <button class="small" disabled={busy} onclick={() => send("briefing")}>Briefing de hoje</button>
+    </div>
+    <!-- Ocupada enquanto a resposta chega: o leitor de tela anuncia o texto pronto, não cada pedaço. -->
+    <div class="messages" bind:this={messages} aria-live="polite" aria-busy={busy}>
       {#each chat as m}
-        <div class="msg {m.role}">
-          {@render rich(m.text)}
-          {#if !m.text && busy}<em>consultando as notas…</em>{/if}
-          {#if m.meta}<small>{m.meta}</small>{/if}
-        </div>
+        <div class="msg {m.role}"><span class="sr-only">{m.role === "user" ? "Você:" : "Copiloto:"}</span>{@render rich(m.text)}{#if !m.text && busy}<em>consultando as notas…</em>{/if}{#if m.meta}<small>{m.meta}</small>{/if}</div>
       {:else}
-        <p class="empty">Pergunte, por exemplo: “o que preciso entregar esta semana?” ou “o que ficou decidido sobre o deploy?”</p>
+        <p class="empty">Pergunte sobre as suas reuniões. Por exemplo:</p>
+        <div class="suggest">
+          {#each EXAMPLES as q}<button onclick={() => send(undefined, q)}>{q}</button>{/each}
+        </div>
       {/each}
     </div>
     <form
@@ -419,7 +602,7 @@
         send();
       }}
     >
-      <input bind:value={draft} disabled={asks.length > 0} placeholder="Pergunte ou peça uma configuração" aria-label="Pergunta ao copiloto" />
+      <textarea rows="2" bind:value={draft} disabled={asks.length > 0} placeholder="Pergunte ou peça um ajuste" aria-label="Pergunta ao Copiloto" onkeydown={enter}></textarea>
       {#if busy}<button type="button" onclick={() => run("chat_interrupt")}>Parar</button>{/if}
       <button class="primary" disabled={busy || !draft.trim()}>Enviar</button>
     </form>
@@ -427,66 +610,104 @@
 </main>
 
 {#if config}
-  <div class="overlay">
+  <dialog aria-labelledby="settings-title" {@attach modal(() => (config = null))} oncancel={(e) => e.preventDefault()}>
     <form
-      class="settings"
       onsubmit={(e) => {
         e.preventDefault();
         saveConfig();
       }}
     >
-      <h2>Ajustes</h2>
-      <label>Pasta das notas (pode ficar dentro do seu vault do Obsidian)<input bind:value={config.notes_dir} /></label>
-      <label>Glossário, separado por vírgula (nomes, projetos e siglas que a transcrição erra)<input bind:value={glossary} /></label>
-      <label>Modelo para extração e chat<input bind:value={config.model_quality} /></label>
-      <label>Modelo para ações ao vivo<input bind:value={config.model_live} /></label>
-      <label>Modelo de transcrição<input bind:value={config.stt_model} /></label>
-      <label>Apagar o áudio bruto depois de (dias)<input type="number" min="0" bind:value={config.audio_retention_days} /></label>
-      <label class="check"><input type="checkbox" bind:checked={config.live_transcription} /> Transcrever durante a reunião (necessário para “Sugerir resposta” e “Explicar tela”)</label>
-      <label class="check"><input type="checkbox" bind:checked={config.panel_hidden_from_share} /> Esconder o painel do compartilhamento de tela (Windows)</label>
-      <label class="check"><input type="checkbox" bind:checked={config.screen_context} disabled={!config.live_transcription} /> Usar a tela como contexto: durante a gravação, captura a tela a cada intervalo e guarda só uma descrição em texto do que mudou{config.live_transcription ? "" : " (precisa da transcrição durante a reunião)"}</label>
-      <label>Intervalo entre capturas de tela (segundos)<input type="number" min="5" bind:value={config.screen_interval_secs} /></label>
-      <label>Atalho: gravar e parar<input bind:value={config.hotkey_record} /></label>
-      <label>Atalho: Sugerir resposta<input bind:value={config.hotkey_suggest} /></label>
-      <label>Atalho: Explicar tela<input bind:value={config.hotkey_explain} /></label>
-      {#if error}<p class="error">{error}</p>{/if}
-      <p>
+      <h2 id="settings-title">Ajustes</h2>
+      <div class="body">
+        <fieldset>
+          <legend>Notas</legend>
+          <!-- svelte-ignore a11y_autofocus -->
+          <label class="field"><span>Pasta das notas</span><input bind:value={config.notes_dir} autofocus /><small>Pode ficar dentro do seu vault do Obsidian.</small></label>
+          <label class="field"><span>Glossário</span><input bind:value={glossary} /><small>Nomes, projetos e siglas que a transcrição erra, separados por vírgula.</small></label>
+          <label class="field"><span>Apagar o áudio bruto depois de (dias)</span><input type="number" min="0" bind:value={config.audio_retention_days} /></label>
+        </fieldset>
+        <fieldset>
+          <legend>Durante a reunião</legend>
+          <label class="check"><input type="checkbox" bind:checked={config.live_transcription} /><span>Transcrever durante a reunião<small>Necessário para “Sugerir resposta” e “Explicar tela”.</small></span></label>
+          <label class="check"><input type="checkbox" bind:checked={config.panel_hidden_from_share} /><span>Esconder o painel do compartilhamento de tela<small>Só no Windows.</small></span></label>
+          <label class="check"><input type="checkbox" bind:checked={config.screen_context} disabled={!config.live_transcription} /><span>Usar a tela como contexto<small>Durante a gravação, captura a tela a cada intervalo e guarda só uma descrição em texto do que mudou.{config.live_transcription ? "" : " Precisa da transcrição durante a reunião."}</small></span></label>
+          <label class="field"><span>Intervalo entre capturas de tela (segundos)</span><input type="number" min="5" bind:value={config.screen_interval_secs} disabled={!config.screen_context} /></label>
+        </fieldset>
+        <fieldset>
+          <legend>Atalhos</legend>
+          <div class="cols">
+            <label class="field"><span>Gravar e parar</span><input bind:value={config.hotkey_record} /></label>
+            <label class="field"><span>Sugerir resposta</span><input bind:value={config.hotkey_suggest} /></label>
+            <label class="field"><span>Explicar tela</span><input bind:value={config.hotkey_explain} /></label>
+          </div>
+          <p class="hint">Exemplo: Ctrl+Shift+F8.</p>
+        </fieldset>
+        {#if config.trusted_tools.length}
+          <fieldset>
+            <legend>Ferramentas sempre permitidas</legend>
+            <ul class="tools">
+              {#each config.trusted_tools as tool}
+                <li><span>{tool.replace(/^mcp__/, "").replace("__", " · ")}</span><button type="button" class="small" onclick={() => config && (config.trusted_tools = config.trusted_tools.filter((t) => t !== tool))}>Revogar</button></li>
+              {/each}
+            </ul>
+            <p class="hint">O Copiloto usa estas sem perguntar. A revogação vale ao salvar.</p>
+          </fieldset>
+        {/if}
+        <details>
+          <summary>Modelos</summary>
+          <label class="field"><span>Modelo das notas e do chat</span><input list="models" bind:value={config.model_quality} /></label>
+          <label class="field"><span>Modelo das ações ao vivo</span><input list="models" bind:value={config.model_live} /></label>
+          <label class="field">
+            <span>Modelo de transcrição</span>
+            <select bind:value={config.stt_model}>
+              {#each STT as m}<option>{m}</option>{/each}
+            </select>
+          </label>
+          <datalist id="models">
+            {#each MODELS as m}<option value={m}></option>{/each}
+          </datalist>
+        </details>
+      </div>
+      {#if error}<p class="error" role="alert">{error}</p>{/if}
+      <footer>
         <button type="button" onclick={() => (config = null)}>Cancelar</button>
         <button class="primary">Salvar</button>
-      </p>
+      </footer>
     </form>
-  </div>
+  </dialog>
 {/if}
 
-<!-- Depois dos Ajustes no documento: a pergunta fica por cima quando os dois estão abertos. -->
+<!-- Depois dos Ajustes: aberta por último, a pergunta fica por cima quando os dois estão abertos. -->
 {#if asks.length}
   {const ask = $derived(asks[0])}
-  <div class="overlay">
-    <!-- A chave recria o formulário a cada pergunta, para o foco valer também na seguinte. -->
-    {#key ask.id}
+  <!-- A chave recria o diálogo a cada pergunta, para o foco valer também na seguinte. -->
+  {#key ask.id}
+    <dialog aria-labelledby="ask-title" {@attach modal(() => answer(false))} oncancel={(e) => e.preventDefault()}>
       <form
-        class="settings"
         onsubmit={(e) => {
           e.preventDefault();
           answer(ask.kind === "secret" ? secret : true);
         }}
       >
-        <h2>{ask.title}</h2>
-        {#each ask.lines as line}<p class="change">{line}</p>{/each}
-        {#if ask.kind === "secret"}
-          <label>Este valor não aparece na conversa nem é enviado ao modelo<input type="password" autocomplete="off" bind:value={secret} {@attach focus} /></label>
-        {/if}
-        {#if error}<p class="error">{error}</p>{/if}
-        <p>
+        <h2 id="ask-title">{ask.title}</h2>
+        <div class="body">
+          {#if asks.length > 1}<p class="hint">Pergunta 1 de {asks.length}</p>{/if}
+          {#each ask.lines as line}<p class="change">{line}</p>{/each}
           {#if ask.kind === "secret"}
-            <button type="button" onclick={() => answer(false)}>Cancelar</button>
-          {:else}
-            <button type="button" onclick={() => answer(false)} {@attach focus}>Cancelar</button>
+            <!-- svelte-ignore a11y_autofocus -->
+            <label class="field"><span>Valor</span><input type={reveal ? "text" : "password"} autocomplete="off" bind:value={secret} autofocus /><small>Não aparece na conversa nem é enviado ao modelo.</small></label>
+            <label class="check"><input type="checkbox" bind:checked={reveal} /><span>Mostrar o valor</span></label>
           {/if}
+          {#if ask.allow_always}<p class="hint">“Sempre permitir” vale para esta ferramenta até você revogar em Ajustes.</p>{/if}
+        </div>
+        {#if error}<p class="error" role="alert">{error}</p>{/if}
+        <footer>
+          <!-- svelte-ignore a11y_autofocus -->
+          <button type="button" autofocus={ask.kind !== "secret"} onclick={() => answer(false)}>Cancelar</button>
           {#if ask.allow_always}<button type="button" onclick={() => answer("always")}>Sempre permitir esta ferramenta</button>{/if}
           <button class="primary" disabled={ask.kind === "secret" && !secret}>{ask.kind === "secret" ? "Guardar" : "Confirmar"}</button>
-        </p>
+        </footer>
       </form>
-    {/key}
-  </div>
+    </dialog>
+  {/key}
 {/if}

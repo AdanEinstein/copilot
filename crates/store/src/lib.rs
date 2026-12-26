@@ -175,10 +175,17 @@ impl Note {
     /// Lê uma nota escrita por `to_markdown`, tolerando edição manual.
     /// Devolve `None` se o arquivo não for uma nota de reunião.
     pub fn parse(md: &str) -> Option<Note> {
-        // Editores no Windows regravam com BOM e CRLF.
+        Self::parse_located(md).map(|(note, _)| note)
+    }
+
+    /// `parse` e, para cada item, o número da linha dele no arquivo (a partir de 0).
+    fn parse_located(md: &str) -> Option<(Note, Vec<usize>)> {
+        // Editores no Windows regravam com BOM e CRLF. Nenhum dos dois muda a contagem de linhas.
         let md = md.strip_prefix('\u{feff}').unwrap_or(md).replace("\r\n", "\n");
         let body = md.strip_prefix("---\n")?;
         let (front, body) = body.split_once("\n---\n")?;
+        let first = md[..md.len() - body.len()].matches('\n').count();
+        let mut located = Vec::new();
         let meta: HashMap<&str, &str> = front.lines().filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim(), v.trim().trim_matches('"'))).collect();
         if meta.get("tipo") != Some(&"reuniao") {
             return None;
@@ -190,7 +197,7 @@ impl Note {
             ..Default::default()
         };
         let mut section = "";
-        for line in body.lines() {
+        for (n, line) in body.lines().enumerate() {
             if let Some(t) = line.strip_prefix("# ") {
                 note.title = t.trim().into();
             } else if let Some(h) = line.strip_prefix("## ") {
@@ -213,13 +220,16 @@ impl Note {
                 }
             } else if section == "Transcrição" {
                 note.lines.extend(parse_line(line));
-            } else if let Some(kind) = Kind::ALL.into_iter().find(|k| k.heading() == section) {
-                note.items.extend(parse_item(kind, line));
+            } else if let Some(kind) = Kind::ALL.into_iter().find(|k| k.heading() == section)
+                && let Some(item) = parse_item(kind, line)
+            {
+                note.items.push(item);
+                located.push(first + n);
             }
         }
         note.summary = note.summary.trim().into();
         note.actions.iter_mut().for_each(|a| a.text = a.text.trim().into());
-        Some(note)
+        Some((note, located))
     }
 }
 
@@ -395,7 +405,7 @@ impl Store {
     /// Grava a nota em `Reuniões/` e indexa, sem nunca sobrescrever outra. Devolve o caminho relativo.
     pub fn save(&self, note: &Note) -> Result<String> {
         let rel = self.free_name(&file_base(note));
-        self.write(&rel, note)?;
+        self.write(&rel, &note.to_markdown())?;
         self.sync()?;
         Ok(rel)
     }
@@ -410,7 +420,7 @@ impl Store {
             rest == ".md" || rest.strip_prefix(" (").and_then(|r| r.strip_suffix(").md")).is_some_and(|n| n.parse::<u32>().is_ok())
         });
         let rel = if keep { old.to_string() } else { self.free_name(&base) };
-        self.write(&rel, note)?;
+        self.write(&rel, &note.to_markdown())?;
         if !keep
             && let Err(e) = std::fs::remove_file(self.dir.join(old))
             && e.kind() != std::io::ErrorKind::NotFound
@@ -433,12 +443,46 @@ impl Store {
     }
 
     /// Temporário + rename: a nota nunca fica pela metade.
-    fn write(&self, rel: &str, note: &Note) -> Result<()> {
+    fn write(&self, rel: &str, md: &str) -> Result<()> {
         let path = self.dir.join(rel);
         std::fs::create_dir_all(path.parent().unwrap())?;
         let tmp = path.with_extension("md.tmp");
-        std::fs::write(&tmp, note.to_markdown())?;
+        std::fs::write(&tmp, md)?;
         std::fs::rename(&tmp, &path).with_context(|| format!("gravando {rel}"))
+    }
+
+    /// Marca ou desmarca o item `index` (posição em `Note::items`, como `parse` devolve) trocando
+    /// só a caixa daquela linha: o resto do arquivo, escrito à mão ou não, fica byte a byte igual.
+    // ponytail: o índice vale para a nota como a interface a leu; se o arquivo mudou fora do app
+    // nesse meio-tempo, a caixa trocada pode ser a de outro item. Caminho: receber também o texto.
+    pub fn set_done(&self, path: &str, index: usize, done: bool) -> Result<Note> {
+        check_path(path)?;
+        let mut md = std::fs::read_to_string(self.dir.join(path)).with_context(|| format!("lendo {path}"))?;
+        let (note, located) = Note::parse_located(&md).with_context(|| format!("{path} não é uma nota de reunião"))?;
+        let Some(item) = note.items.get(index) else { bail!("este item não existe mais em {path}: a nota mudou; abra-a de novo e repita") };
+        if !item.kind.checkbox() {
+            bail!("só tarefas e pendências podem ser marcadas como feitas; decisões e dúvidas não têm caixa");
+        }
+        if item.done == done {
+            return Ok(note);
+        }
+        // O mesmo recorte de `parse_item`: o que vem depois do `- `, sem os espaços em volta.
+        let start: usize = md.split_inclusive('\n').take(located[index]).map(str::len).sum();
+        let rest = &md[start..].split('\n').next().unwrap_or_default()[2..];
+        if ["[ ] ", "[x] ", "[X] "].iter().any(|b| rest.trim().starts_with(b)) {
+            let mark = start + 2 + rest.len() - rest.trim_start().len() + 1; // o caractere entre os colchetes
+            md.replace_range(mark..mark + 1, if done { "x" } else { " " });
+        } else {
+            md.insert_str(start + 2, "[x] "); // item escrito à mão sem caixa: só chega aqui para marcar
+        }
+        // Só grava se a nota relida ficou como pedido: nenhuma linha estranha vira outra coisa.
+        let changed = Note::parse(&md).filter(|n| n.items.len() == note.items.len() && n.items[index].done == done);
+        let Some(changed) = changed else { bail!("não consegui marcar este item; edite a linha dele direto na nota") };
+        self.write(path, &md)?;
+        // O mtime pode não mudar (disco com resolução de segundos): esta nota é reindexada de qualquer jeito.
+        self.forget(path)?;
+        self.sync()?;
+        Ok(changed)
     }
 
     /// Busca textual (BM25, sem diferenciar acentos) em falas, resumos e itens.
@@ -694,6 +738,69 @@ mod tests {
         assert!(vault.join(&long).exists() && long.rsplit('/').next().unwrap().len() <= 255, "{} bytes", long.len());
         // Nenhum temporário sobra.
         assert!(std::fs::read_dir(vault.join("Reuniões")).unwrap().all(|e| e.unwrap().path().extension().is_some_and(|x| x == "md")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn set_done_flips_only_the_checkbox() {
+        let dir = temp();
+        let vault = dir.join("vault");
+        let store = Store::open(&vault, &dir.join("data/index.sqlite")).unwrap();
+        let path = store.save(&sample()).unwrap();
+        let file = vault.join(&path);
+        // Seção escrita à mão com título que o app não conhece, BOM e CRLF: tudo tem que sobreviver.
+        let hand = std::fs::read_to_string(&file).unwrap().replace("\n## Decisões\n", "\n## Minhas notas\nrascunho   com espaços no fim  \n- [ ] isto não é item da nota\n\n## Decisões\n");
+        let original = format!("\u{feff}{}", hand.replace('\n', "\r\n"));
+        std::fs::write(&file, &original).unwrap();
+        let open = |store: &Store| store.items(&ItemFilter::default()).unwrap().len();
+
+        // Itens na ordem do arquivo: 0 decisão, 1 tarefa, 2 pendência, 3 dúvida.
+        let note = store.set_done(&path, 1, true).unwrap();
+        assert!(note.items[1].done && !note.items[2].done);
+        let marked = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(marked, original.replace("- [ ] Atualizar o runbook", "- [x] Atualizar o runbook"));
+        assert!(marked.starts_with('\u{feff}') && !marked.replace("\r\n", "").contains('\n'), "BOM e CRLF ficam");
+        assert_eq!(open(&store), 3, "o índice acompanha");
+
+        // Desfazer logo em seguida devolve o arquivo byte a byte, e o índice não fica para trás.
+        assert!(!store.set_done(&path, 1, false).unwrap().items[1].done);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        assert_eq!(open(&store), 4);
+
+        // Erros não gravam nada.
+        let err = |index| store.set_done(&path, index, true).unwrap_err().to_string();
+        assert!(err(0).contains("só tarefas e pendências") && err(3).contains("só tarefas e pendências"), "decisão e dúvida não têm caixa");
+        assert!(err(4).contains("não existe mais"), "fora da lista");
+        assert!(store.set_done("../x.md", 0, true).unwrap_err().to_string().contains("caminho fora da pasta de notas"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        assert!(std::fs::read_dir(vault.join("Reuniões")).unwrap().all(|e| e.unwrap().path().extension().is_some_and(|x| x == "md")), "nenhum temporário sobra");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn set_done_handles_hand_written_items() {
+        let dir = temp();
+        let vault = dir.join("vault");
+        let store = Store::open(&vault, &dir.join("data/index.sqlite")).unwrap();
+        let path = store.save(&sample()).unwrap();
+        let file = vault.join(&path);
+        // Tarefa sem caixa e pendência marcada com X maiúsculo, como alguém escreveria no Obsidian.
+        let original = std::fs::read_to_string(&file)
+            .unwrap()
+            .replace("- [ ] Atualizar o runbook", "-   Ligar para o fornecedor\n- [ ] Atualizar o runbook")
+            .replace("- [ ] Enviar as credenciais", "- [X] Enviar as credenciais");
+        std::fs::write(&file, &original).unwrap();
+
+        // Itens: 0 decisão, 1 tarefa sem caixa, 2 tarefa, 3 pendência feita, 4 dúvida.
+        let note = store.set_done(&path, 1, true).unwrap();
+        assert_eq!((note.items[1].text.as_str(), note.items[1].done), ("Ligar para o fornecedor", true));
+        let boxed = original.replace("-   Ligar", "- [x]   Ligar");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), boxed);
+        // Já está como pedido: o arquivo não é tocado (o X maiúsculo continua).
+        assert!(store.set_done(&path, 3, true).unwrap().items[3].done);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), boxed);
+        assert!(!store.set_done(&path, 3, false).unwrap().items[3].done);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), boxed.replace("- [X] Enviar", "- [ ] Enviar"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

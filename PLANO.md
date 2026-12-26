@@ -20,6 +20,15 @@ Decisões da Fase 2:
 - **Conectores trocam com a conversa aberta** (`setMcpServers`), sem perder o histórico.
 - **Lembrete é contagem local** de itens vencendo, sem chamar o modelo.
 
+**Revisão de interface em 2026-12-26**, a partir da crítica e do audit guardados em `.impeccable/`. Produto em [PRODUCT.md](PRODUCT.md), sistema visual em [DESIGN.md](DESIGN.md). Decisões:
+
+- **Seletor de arquivo pelo `tauri-plugin-dialog`, chamado só do Rust** (`import_pick`): sem pacote JS e sem permissão na interface. O plugin troca `window.alert` e `window.confirm` da webview por chamadas que a interface não tem permissão de fazer: a interface não usa nenhum dos dois.
+- **Marcar tarefa edita uma linha do Markdown** (`item_set_done`), sem regenerar a nota: o que o usuário escreveu à mão fica byte a byte.
+- **Busca na lista usa o índice FTS5 que já existia** (`notes_search`), sem sincronizar a cada tecla.
+- **Diálogos são `<dialog>` nativos** (`showModal`): foco preso e fundo inerte sem código próprio. O Esc continua tratado pela janela, para a tecla segurada não fechar dois.
+- **Copiloto recolhível**: abaixo de 1000 px de largura ele começa fechado e a nota fica com a largura toda; o botão "Copiloto" abre e fecha em qualquer largura.
+- **Vermelho tem dois papéis separados**: `--rec` é só o ponto de gravação; `--danger` é texto de ação destrutiva e de erro.
+
 Desvios em relação ao texto abaixo, decididos durante a implementação:
 
 - **Sem `rubato`**: o resample para 16 kHz é um FIR + interpolação linear de ~40 linhas na crate `audio`, com teste. Uma dependência (e três transitivas) a menos.

@@ -37,6 +37,21 @@ const status = (state: string, note: string | null = null) => {
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let meter = 0;
 let pending = [{ name: "20261221-150000", started: "2026-12-21 15:00", minutes: 42 }];
+// Segunda nota, para exercitar a troca de nota, a busca e a volta do salto da citação.
+const older = {
+  path: "Reuniões/2026-12-18 1430 Planejamento do trimestre.md",
+  title: "Planejamento do trimestre",
+  date: "2026-12-18",
+  start: "14:30",
+  duration_min: 64,
+  summary: "O time fechou as três prioridades do trimestre e adiou a migração do banco para depois do deploy da API de pagamentos.",
+  items: [{ kind: "task", text: "Escrever a proposta da migração do banco.", owner: "Eu", due: "2027-01-15", done: true, sources: [2] }],
+  lines: [
+    { id: 1, secs: 20, speaker: "Outros", text: "A prioridade um continua sendo a API de pagamentos." },
+    { id: 2, secs: 3725, speaker: "Eu", text: "A migração do banco fica para depois; eu escrevo a proposta em janeiro." },
+  ],
+};
+const all = [{ path, ...note }, older];
 
 mockIPC(
   async (cmd, args) => {
@@ -58,11 +73,27 @@ mockIPC(
       case "chat_interrupt":
         return;
       case "notes_list":
-        return [{ path, date: note.date, start: note.start, title: note.title }];
+        return all.map((n) => ({ path: n.path, date: n.date, start: n.start, title: n.title }));
       case "note_get":
-        return note;
+        return all.find((n) => n.path === (args as { path: string }).path);
+      case "item_set_done": {
+        const { path, index, done } = args as { path: string; index: number; done: boolean };
+        const found = all.find((n) => n.path === path)!;
+        found.items[index].done = done;
+        return found;
+      }
+      case "notes_search": {
+        const words = (args as { query: string }).query.toLowerCase().split(/\s+/).filter((w) => w.length > 1);
+        return all.flatMap((n) => n.lines.filter((l) => words.some((w) => l.text.toLowerCase().includes(w))).map((l) => ({ path: n.path, block: l.id, date: n.date, title: n.title, text: l.text })));
+      }
+      case "import_pick":
+        return "/home/voce/Vídeos/reuniao.mp4";
+      case "import_audio":
+        await status("transcribing");
+        await wait(1200);
+        return status("idle", path);
       case "config_get":
-        return { notes_dir: "~/Documentos/Copilot", model_quality: "claude-opus-5-6", model_live: "claude-haiku-5-5", stt_model: "parakeet", glossary: ["Azure DevOps", "runbook"], audio_retention_days: 7, live_transcription: true, hotkey_record: "Ctrl+Shift+F7", hotkey_suggest: "Ctrl+Shift+F8", hotkey_explain: "Ctrl+Shift+F9", panel_hidden_from_share: true, screen_context: false, screen_interval_secs: 30, connectors: [], claude_connectors: false, trusted_tools: [], onboarded: true };
+        return { notes_dir: "~/Documentos/Copilot", model_quality: "claude-opus-5-6", model_live: "claude-haiku-5-5", stt_model: "parakeet", glossary: ["Azure DevOps", "runbook"], audio_retention_days: 7, live_transcription: true, hotkey_record: "Ctrl+Shift+F7", hotkey_suggest: "Ctrl+Shift+F8", hotkey_explain: "Ctrl+Shift+F9", panel_hidden_from_share: true, screen_context: false, screen_interval_secs: 30, connectors: [], claude_connectors: false, trusted_tools: ["mcp__jira__create_ticket"], onboarded: true };
       case "asks_pending":
         return [];
       case "ask_reply":

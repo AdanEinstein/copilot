@@ -1,15 +1,20 @@
-/* Estilo da janela principal. */
+/* Estilo da janela principal e do painel flutuante. */
 :root {
   color-scheme: light dark;
-  --bg: light-dark(#f6f5f2, #1b1c1e);
-  --panel: light-dark(#ffffff, #232528);
+  --bg: light-dark(#f6f5f2, #1b1c1e); /* recuado: barra, lista e Copiloto */
+  --panel: light-dark(#ffffff, #232528); /* leitura e controles */
   --text: light-dark(#1f2328, #e6e4df);
-  --muted: light-dark(#6b7280, #9aa0a6);
-  --line: light-dark(#e3e1dc, #34373b);
+  --muted: light-dark(#605e58, #a6a39c); /* 4,5:1 ou mais em --bg, --panel e --hit */
+  --line: light-dark(#e3e1dc, #34373b); /* só divisória: não delimita controle */
+  --edge: light-dark(#85827b, #7b7e83); /* borda de controle: 3:1 ou mais em --bg e --panel */
   --accent: light-dark(#2f5fd0, #8ab0ff);
-  --rec: #dc2626;
-  --error: light-dark(#dc2626, #f87171); /* só texto: o --rec não tem contraste no escuro */
+  --on-accent: light-dark(#ffffff, #10131a);
+  --select: light-dark(#e9eefb, #2b3550); /* item escolhido e citação */
+  --hover: light-dark(#ecebe6, #2e3034);
+  --rec: light-dark(#dc2626, #f04545); /* só o ponto de gravação */
+  --danger: light-dark(#c42121, #f87171); /* texto de ação destrutiva e de erro */
   --hit: light-dark(#fff3c4, #4a3f12);
+  --veil: rgb(0 0 0 / 0.45);
   font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
 }
 
@@ -27,6 +32,14 @@ body,
 body {
   background: var(--bg);
   color: var(--text);
+  accent-color: var(--accent);
+  caret-color: var(--accent);
+  scrollbar-color: var(--edge) transparent;
+}
+
+::selection {
+  background: var(--select);
+  color: var(--text);
 }
 
 #app {
@@ -34,43 +47,86 @@ body {
   flex-direction: column;
 }
 
+/* Vence o `display` das regras abaixo. */
+[hidden] {
+  display: none !important;
+}
+
+/* Só para leitor de tela. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 button,
-input {
+input,
+textarea,
+select {
   font: inherit;
   color: inherit;
 }
 
+/* Não encolhe nem quebra: a posição de cada botão da barra é a mesma em qualquer largura. */
 button {
+  flex: none;
+  min-height: 24px;
   padding: 5px 11px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--edge);
   border-radius: 6px;
   background: var(--panel);
+  white-space: nowrap;
   cursor: pointer;
+  transition:
+    background-color 0.12s ease-out,
+    border-color 0.12s ease-out;
 }
 
 button:hover:not(:disabled) {
-  border-color: var(--accent);
+  background: var(--hover);
 }
 
-button:disabled {
+button:active:not(:disabled) {
+  background: var(--line);
+}
+
+button:disabled,
+input:disabled,
+textarea:disabled,
+select:disabled {
   opacity: 0.5;
   cursor: default;
 }
 
-button:focus-visible,
-input:focus-visible {
+:focus-visible {
   outline: 2px solid var(--accent);
-  outline-offset: 1px;
+  outline-offset: 2px;
 }
 
 button.primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: light-dark(#fff, #10131a);
+  color: var(--on-accent);
+}
+
+button.primary:hover:not(:disabled) {
+  background: color-mix(in oklab, var(--accent) 86%, var(--text));
+}
+
+button.primary:active:not(:disabled) {
+  background: color-mix(in oklab, var(--accent) 74%, var(--text));
 }
 
 button.danger {
-  color: var(--rec);
+  color: var(--danger);
+}
+
+button.small {
+  padding: 2px 8px;
+  font-size: 12px;
 }
 
 /* Cobre toda a largura do botão que substitui ("Descartar", "Apagar"). */
@@ -79,28 +135,66 @@ button.keep {
 }
 
 button.record {
-  padding: 7px 16px;
-  border-color: var(--rec);
-  color: var(--rec);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   font-weight: 600;
 }
 
-input {
+button[aria-expanded="true"] {
+  background: var(--select);
+}
+
+/* Par "Manter" + ação: os dois entram no fluxo de quem os contém, no lugar do gatilho. */
+.armed {
+  display: contents;
+}
+
+input,
+textarea,
+select {
   width: 100%;
   padding: 6px 9px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--edge);
   border-radius: 6px;
   background: var(--panel);
 }
 
-h1 {
-  margin: 0 0 2px;
-  font-size: 20px;
+input[type="checkbox"] {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
 }
 
-h2 {
-  margin: 18px 0 6px;
+::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
+/* Cresce com o texto onde o motor suporta; nos outros ficam as duas linhas do `rows`. */
+textarea {
+  display: block;
+  max-height: 8lh;
+  resize: none;
+  field-sizing: content;
+}
+
+h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 650;
+  line-height: 1.3;
+  text-wrap: balance;
+}
+
+h2,
+legend,
+summary {
+  margin: 20px 0 6px;
+  padding: 0;
   font-size: 12px;
+  font-weight: 600;
   letter-spacing: 0.06em;
   text-transform: uppercase;
   color: var(--muted);
@@ -110,9 +204,9 @@ header {
   display: flex;
   align-items: center;
   gap: 10px;
+  min-height: 56px;
   padding: 10px 14px;
   border-bottom: 1px solid var(--line);
-  background: var(--panel);
 }
 
 .grow {
@@ -120,27 +214,26 @@ header {
 }
 
 .dot {
-  width: 12px;
-  height: 12px;
+  flex: none;
+  width: 10px;
+  height: 10px;
   border-radius: 50%;
   background: var(--rec);
+}
+
+.dot.live {
   animation: pulse 1.2s ease-in-out infinite;
 }
 
+/* Pausa não é um vermelho apagado: é um anel sem preenchimento. */
 .dot.paused {
-  animation: none;
-  opacity: 0.4;
+  border: 2px solid var(--muted);
+  background: none;
 }
 
 @keyframes pulse {
   50% {
     opacity: 0.35;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .dot {
-    animation: none;
   }
 }
 
@@ -150,39 +243,73 @@ header {
 
 .levels {
   display: grid;
-  grid-template-columns: auto 90px;
-  gap: 0 6px;
+  gap: 3px;
+  font-size: 12px;
+  line-height: 1;
+  color: var(--muted);
+}
+
+.level {
+  display: flex;
   align-items: center;
-  font-size: 11px;
+  gap: 6px;
+}
+
+.level span {
+  width: 42px;
+}
+
+.level meter {
+  width: 72px;
+  height: 8px;
+}
+
+.state,
+.empty,
+.meta,
+.hint {
   color: var(--muted);
 }
 
-.levels meter {
-  width: 90px;
-  height: 7px;
-}
-
-.state {
+.working {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   color: var(--muted);
 }
 
-.state.error,
-.banner.error {
-  color: var(--error);
+.working progress {
+  width: 72px;
+  height: 6px;
+}
+
+.error {
+  color: var(--danger);
 }
 
 .banner {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
   margin: 0;
   padding: 7px 14px;
   border-bottom: 1px solid var(--line);
-  background: var(--panel);
+}
+
+.banner span {
+  flex: 1;
+  overflow-wrap: anywhere;
 }
 
 main {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 230px minmax(0, 1fr) 360px;
+  grid-template-columns: clamp(180px, 22vw, 230px) minmax(0, 1fr);
+}
+
+main.chat {
+  grid-template-columns: clamp(180px, 22vw, 230px) minmax(0, 1fr) clamp(300px, 31vw, 360px);
 }
 
 nav,
@@ -193,101 +320,221 @@ aside {
   padding: 4px 14px 16px;
 }
 
-nav,
-aside {
-  background: var(--panel);
+nav ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
 
-nav {
-  border-right: 1px solid var(--line);
+nav .search {
+  margin-top: 10px;
 }
 
-aside {
-  display: flex;
-  flex-direction: column;
-  border-left: 1px solid var(--line);
-}
-
-nav button {
+/* Linha da lista: sem borda própria; o estado vem do fundo. */
+nav .row {
   display: block;
   width: 100%;
-  margin-bottom: 4px;
+  margin-bottom: 2px;
+  padding: 6px 9px;
   border-color: transparent;
+  background: none;
   text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
-nav button.active {
-  border-color: var(--accent);
+nav .row:hover {
+  background: var(--hover);
+}
+
+nav .row[aria-current] {
+  background: var(--select);
 }
 
 nav small {
   display: block;
-  color: var(--muted);
-}
-
-.empty,
-.meta {
-  color: var(--muted);
-}
-
-.meta button {
-  margin-left: 6px;
-  padding: 2px 8px;
   font-size: 12px;
+  color: var(--muted);
 }
 
-article ul {
+nav .pending {
+  margin-bottom: 8px;
+}
+
+nav .import {
+  margin-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+nav .import input {
+  margin: 6px 0;
+}
+
+/* A nota é a superfície de leitura: corpo maior e linha de até 70 caracteres. */
+article {
+  padding: 20px 28px 28px;
+  border-inline: 1px solid var(--line);
+  background: var(--panel);
+  font-size: 15px;
+  line-height: 1.6;
+}
+
+article > * {
+  max-width: 70ch;
+}
+
+article > p {
+  margin: 0 0 8px;
+  text-wrap: pretty;
+}
+
+.meta {
+  margin: 2px 0 0;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.confirm {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+}
+
+.confirm p {
+  flex-basis: 100%;
+  margin: 0 0 4px;
+}
+
+/* Volta do salto da citação: fica à vista enquanto a nota rola. */
+.back {
+  position: sticky;
+  top: 8px;
+  z-index: 1;
+  display: block;
+  margin: 0 0 8px auto;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 0.18);
+}
+
+article ul,
+article ol {
   margin: 0;
-  padding-left: 18px;
+  padding-left: 20px;
 }
 
 article li {
   margin-bottom: 4px;
 }
 
-li.done {
+ul.checks {
+  padding-left: 0;
+  list-style: none;
+}
+
+ul.checks li {
+  display: flex;
+  gap: 9px;
+}
+
+ul.checks input {
+  margin-top: 4px;
+}
+
+li.done .text {
   text-decoration: line-through;
   color: var(--muted);
 }
 
 .tag {
-  margin-left: 4px;
+  margin-left: 6px;
+  font-size: 13px;
   color: var(--muted);
   white-space: nowrap;
 }
 
 .cite {
-  margin-left: 3px;
-  padding: 0 6px;
-  border-radius: 10px;
-  font-size: 11px;
+  margin-left: 4px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--select);
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
   color: var(--accent);
 }
 
+.cite:hover:not(:disabled) {
+  background: var(--select);
+  text-decoration: underline;
+}
+
 .line {
-  margin: 0;
-  padding: 3px 6px;
+  margin: 0 -8px;
+  padding: 3px 8px;
   border-radius: 4px;
-  scroll-margin: 80px;
+  scroll-margin: 96px;
 }
 
 .line.agent {
   white-space: pre-line; /* quebras de linha do agente, sem os espaços do template */
 }
 
+/* Salto da citação: a fala acende, fica um instante e apaga sozinha. */
 .line.hit {
   background: var(--hit);
+  animation: hit 3.6s ease-out forwards;
+}
+
+@keyframes hit {
+  0%,
+  60% {
+    background: var(--hit);
+  }
+  100% {
+    background: transparent;
+  }
 }
 
 .line time {
-  color: var(--muted);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
+  color: var(--muted);
 }
 
-.line strong.me {
+.line.hit time {
+  color: var(--text);
+}
+
+.line strong.me,
+.heard strong.me {
   color: var(--accent);
+}
+
+aside {
+  display: flex;
+  flex-direction: column;
+}
+
+aside .head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 14px 0 8px;
+}
+
+aside .head h2 {
+  flex: 1;
+  margin: 0;
 }
 
 .messages {
@@ -296,82 +543,200 @@ li.done {
   overflow-y: auto;
 }
 
+.messages > p {
+  margin: 0 0 8px;
+}
+
 .msg {
-  margin-bottom: 10px;
-  padding: 8px 10px;
-  border-radius: 8px;
+  margin-bottom: 12px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
+/* Só a fala do usuário ganha caixa; a resposta é texto corrido. */
 .msg.user {
   margin-left: 40px;
-  background: var(--bg);
-}
-
-.msg.assistant {
+  padding: 7px 10px;
   border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
 }
 
 .msg small {
   display: block;
   margin-top: 6px;
+  font-size: 12px;
   color: var(--muted);
-  font-size: 11px;
+}
+
+.suggest {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.suggest button {
+  max-width: 100%;
+  text-align: left;
+  white-space: normal;
 }
 
 aside form {
   display: flex;
+  align-items: flex-end;
   gap: 6px;
   padding-top: 8px;
 }
 
-.overlay {
-  position: fixed;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  overflow: auto;
-  padding: 16px;
-  background: rgb(0 0 0 / 0.45);
-}
-
-.settings {
+/* Diálogo modal nativo: título, corpo que rola e rodapé sempre à vista. */
+dialog {
   width: min(560px, 92vw);
   max-height: calc(100vh - 32px);
-  overflow: auto;
-  padding: 4px 18px 8px;
+  padding: 0;
+  border: 1px solid var(--line);
   border-radius: 10px;
   background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 12px 40px rgb(0 0 0 / 0.28);
+  transition:
+    opacity 0.16s ease-out,
+    translate 0.16s ease-out;
 }
 
-.settings label {
-  display: block;
-  margin-bottom: 10px;
-  color: var(--muted);
-  font-size: 12px;
-}
-
-.settings p {
+dialog[open] {
   display: flex;
-  justify-content: flex-end;
-  gap: 8px;
 }
 
-.settings .error {
-  justify-content: flex-start;
-  color: var(--error);
+@starting-style {
+  dialog[open] {
+    opacity: 0;
+    translate: 0 6px;
+  }
+}
+
+dialog::backdrop {
+  background: var(--veil);
+}
+
+dialog form {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-height: 0;
+}
+
+dialog h2 {
+  margin: 0;
+  padding: 14px 18px 10px;
+  font-size: 16px;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--text);
+}
+
+dialog .body {
+  min-height: 0;
+  overflow-y: auto;
+  padding: 2px 18px 6px;
+}
+
+dialog .error {
+  margin: 0;
+  padding: 8px 18px 0;
   overflow-wrap: anywhere;
 }
 
-.settings label.check {
+dialog footer {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 8px;
-  align-items: center;
+  padding: 12px 18px;
 }
 
-.settings label.check input {
-  width: auto;
+fieldset {
+  margin: 0 0 16px;
+  padding: 0;
+  border: 0;
+}
+
+legend,
+summary {
+  margin: 0 0 8px;
+}
+
+summary {
+  cursor: pointer;
+}
+
+.field {
+  display: block;
+  margin-bottom: 10px;
+}
+
+.field > span {
+  display: block;
+  margin-bottom: 3px;
+  font-size: 13px;
+}
+
+.field small,
+.check small {
+  display: block;
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.hint {
+  margin: 0 0 8px;
+  font-size: 12px;
+}
+
+.check {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-height: 24px;
+  margin-bottom: 8px;
+}
+
+.check input {
+  margin-top: 3px;
+}
+
+.cols {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.tools {
+  margin: 0 0 8px;
+  padding: 0;
+  list-style: none;
+}
+
+.tools li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.tools span {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+
+.change {
+  margin: 0 0 6px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: var(--bg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 /* Painel flutuante das ações ao vivo */
@@ -383,6 +748,8 @@ aside form {
 }
 
 .panel header {
+  gap: 6px;
+  min-height: 0;
   padding: 6px 8px;
   font-size: 12px;
 }
@@ -407,12 +774,8 @@ aside form {
 
 .panel .asked,
 .panel .heard {
+  font-size: 13px;
   color: var(--muted);
-  font-size: 12px;
-}
-
-.panel .error {
-  color: var(--error);
 }
 
 .panel form {
@@ -420,46 +783,34 @@ aside form {
   border-top: 1px solid var(--line);
 }
 
-button.mini {
-  margin-left: 6px;
-  padding: 1px 8px;
-  font-size: 11px;
-  text-transform: none;
-  letter-spacing: 0;
+/* Janela estreita: os medidores perdem o rótulo e, com o descarte armado, a barra fica só com a decisão. */
+@media (width < 1000px) {
+  .level span {
+    display: none;
+  }
+
+  .level meter {
+    width: 44px;
+  }
+
+  header.deciding .aux {
+    display: none;
+  }
+
+  .cols {
+    grid-template-columns: 1fr;
+  }
 }
 
-.settings .change {
-  margin: 4px 0;
-  padding: 6px 8px;
-  border-radius: 6px;
-  background: var(--bg);
-  font-family: ui-monospace, monospace;
-  font-size: 12px;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  justify-content: flex-start;
-}
+/* O estado continua à vista sem o movimento: o ponto fica aceso e o destaque fica até o Esc. */
+@media (prefers-reduced-motion: reduce) {
+  .dot.live,
+  .line.hit {
+    animation: none;
+  }
 
-nav .import {
-  margin-top: 14px;
-  padding-top: 10px;
-  border-top: 1px solid var(--line);
-  font-size: 12px;
-  color: var(--muted);
-}
-
-nav .import input {
-  margin: 4px 0 6px;
-}
-
-nav .pending {
-  margin-bottom: 8px;
-  font-size: 12px;
-}
-
-nav .import button,
-nav .pending button {
-  display: inline-block;
-  width: auto;
-  border-color: var(--line);
+  button,
+  dialog {
+    transition: none;
+  }
 }

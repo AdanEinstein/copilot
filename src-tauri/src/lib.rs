@@ -745,6 +745,20 @@ fn import_audio(app: AppHandle, path: String) -> Cmd<()> {
     Ok(())
 }
 
+/// Abre o seletor de arquivo do sistema para a importação. `None` se o usuário cancelar.
+#[tauri::command(async)]
+fn import_pick(app: AppHandle) -> Cmd<Option<String>> {
+    use tauri_plugin_dialog::DialogExt;
+    // ponytail: lista fixa do que costuma chegar; o ffmpeg lê mais formatos que estes.
+    let mut dialog = app.dialog().file().add_filter("Áudio ou vídeo", &["wav", "mp3", "m4a", "aac", "ogg", "opus", "flac", "mp4", "mkv", "mov", "webm"]);
+    if let Some(window) = app.get_webview_window("main") {
+        dialog = dialog.set_parent(&window);
+    }
+    // Espera a escolha: só pode rodar fora da thread principal, como todo comando `async` daqui.
+    let picked = dialog.blocking_pick_file().map(|file| file.into_path().map(|p| p.to_string_lossy().into_owned()));
+    picked.transpose().map_err(|e| e.to_string())
+}
+
 /// Converte `path` para o WAV da trilha do sistema em `dir`.
 fn convert(path: &str, dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
@@ -855,6 +869,35 @@ fn notes_list(app: AppHandle) -> Cmd<Vec<NoteMeta>> {
     let store = st.store.lock().unwrap();
     store.sync().map_err(text)?; // pega o que foi editado fora do app
     store.list().map_err(text)
+}
+
+/// Resultado da busca na lista de notas. `block` só existe quando o trecho é uma fala.
+#[derive(Debug, PartialEq, Serialize)]
+struct SearchHit {
+    path: String,
+    block: Option<u32>,
+    date: String,
+    title: String,
+    text: String,
+}
+
+fn search_hit(hit: store::Hit) -> SearchHit {
+    // Item também guarda um bloco (a fala de origem), mas o trecho achado não é a fala.
+    let block = if hit.kind == "speech" { hit.block.strip_prefix('s').and_then(|id| id.parse().ok()) } else { None };
+    SearchHit { path: hit.path, block, date: hit.date, title: hit.title, text: hit.text }
+}
+
+/// Busca nas notas. Sem `sync`: roda a cada tecla; o que mudou fora do app entra na próxima `notes_list`.
+#[tauri::command(async)]
+fn notes_search(app: AppHandle, query: String) -> Cmd<Vec<SearchHit>> {
+    let hits = app.state::<State>().store.lock().unwrap().search(&query, 20).map_err(text)?;
+    Ok(hits.into_iter().map(search_hit).collect())
+}
+
+/// Marca ou desmarca uma tarefa ou pendência na própria nota. `index` é a posição em `items` de `note_get`.
+#[tauri::command(async)]
+fn item_set_done(app: AppHandle, path: String, index: usize, done: bool) -> Cmd<Note> {
+    app.state::<State>().store.lock().unwrap().set_done(&path, index, done).map_err(text)
 }
 
 fn load_note(st: &State, path: &str) -> Result<Note> {
@@ -1553,6 +1596,8 @@ pub fn run() {
         // Primeiro plugin: abrir o app de novo mostra o que já está na bandeja e encerra este.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_window(app)))
         .plugin(tauri_plugin_opener::init())
+        // Só o seletor de arquivo, chamado daqui: a interface não recebe permissão de `dialog:*`.
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| Ok(setup(app.handle())?))
         .invoke_handler(tauri::generate_handler![
@@ -1562,6 +1607,8 @@ pub fn run() {
             record_discard,
             record_stop,
             notes_list,
+            notes_search,
+            item_set_done,
             note_get,
             note_reextract,
             note_open,
@@ -1577,6 +1624,7 @@ pub fn run() {
             asks_pending,
             ask_reply,
             import_audio,
+            import_pick,
             sessions_pending,
             session_reprocess,
             session_delete,
@@ -1655,6 +1703,16 @@ mod tests {
         assert!(!inherits(old, item(Kind::Task, "Marcar reunião", false, &[5])), "outro item");
         assert!(!inherits(item(Kind::Task, "Enviar proposta", false, &[3]), item(Kind::Task, "Enviar proposta", false, &[3])), "antigo em aberto");
         assert!(!inherits(item(Kind::Task, "a", true, &[]), item(Kind::Task, "b", false, &[])), "listas vazias não são a mesma origem");
+    }
+
+    #[test]
+    fn search_hit_block_only_for_speech() {
+        let hit = |block: &str, kind: &str| store::Hit { path: "Reuniões/x.md".into(), block: block.into(), kind: kind.into(), date: "2026-12-25".into(), title: "t".into(), text: "trecho".into() };
+        assert_eq!(search_hit(hit("s31", "speech")).block, Some(31));
+        assert_eq!(search_hit(hit("s35", "task")).block, None, "item aponta para a fala de origem, mas não é a fala");
+        assert_eq!(search_hit(hit("", "summary")).block, None);
+        let shape = json!(search_hit(hit("s31", "speech")));
+        assert_eq!(shape, json!({ "path": "Reuniões/x.md", "block": 31, "date": "2026-12-25", "title": "t", "text": "trecho" }));
     }
 
     #[test]
