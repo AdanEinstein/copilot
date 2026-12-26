@@ -315,7 +315,8 @@ fn start(app: &AppHandle) -> Result<()> {
     let (screens, paused, stopped) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
     let (watched, errors, over) = (app.clone(), capture.errors.clone(), stopped.clone());
     std::thread::spawn(move || watch_audio(&watched, has_live, &errors, &writer_dead, &over));
-    let watch = cfg.screen_context || std::env::var("COPILOT_SCREEN_CONTEXT").is_ok();
+    // A variável é só do autoteste: no app instalado, ver a tela depende só da configuração.
+    let watch = cfg.screen_context || (cfg!(debug_assertions) && std::env::var("COPILOT_SCREEN_CONTEXT").is_ok());
     if watch && live.is_some() {
         let (app, dir, model, interval) = (app.clone(), dir.clone(), cfg.model_live.clone(), cfg.screen_interval_secs.max(5));
         let (screens, paused, stopped) = (screens.clone(), paused.clone(), stopped.clone());
@@ -844,13 +845,17 @@ fn chat_send(app: AppHandle, text: String, kind: Option<String>) -> Cmd<Value> {
     let model = st.cfg.lock().unwrap().model_quality.clone();
     let now = Local::now();
     let today = format!("{} ({})", now.format("%Y-%m-%d"), WEEKDAYS[now.weekday().num_days_from_monday() as usize]);
+    let reply = st.sidecar.call("chat.send", json!({ "thread": "main", "text": text, "kind": kind, "model": model, "today": today })).map_err(self::text)?;
     if kind.as_deref() == Some("onboarding") {
-        // Flag interna: a conversa guiada só é oferecida uma vez.
+        // Flag interna: a conversa guiada só é oferecida uma vez. Só depois da resposta, e
+        // relendo a configuração, que o agente pode ter mudado durante a conversa.
         let mut cfg = st.cfg.lock().unwrap().clone();
         cfg.onboarded = true;
-        apply_config(&app, cfg).map_err(self::text)?;
+        if let Err(e) = apply_config(&app, cfg) {
+            eprintln!("não consegui registrar o fim da conversa guiada: {e:#}");
+        }
     }
-    st.sidecar.call("chat.send", json!({ "thread": "main", "text": text, "kind": kind, "model": model, "today": today })).map_err(self::text)
+    Ok(reply)
 }
 
 #[tauri::command(async)]
@@ -898,14 +903,24 @@ fn config_get(app: AppHandle) -> Config {
 }
 
 /// Valida, grava e passa a usar a configuração. Devolve avisos que não impedem o uso.
-pub(crate) fn apply_config(app: &AppHandle, config: Config) -> Result<Vec<String>> {
+pub(crate) fn apply_config(app: &AppHandle, mut config: Config) -> Result<Vec<String>> {
     let st = app.state::<State>();
     if config.notes_dir.trim().is_empty() {
         bail!("a pasta das notas não pode ficar vazia");
     }
+    if let Some(rest) = config.notes_dir.strip_prefix("~/") {
+        config.notes_dir = app.path().home_dir()?.join(rest).to_string_lossy().into_owned();
+    }
+    if !Path::new(&config.notes_dir).is_absolute() {
+        bail!("use o caminho completo da pasta das notas");
+    }
     // Abre a pasta nova antes de gravar: caminho inválido não vira configuração.
     let store = Store::open(Path::new(&config.notes_dir), &st.data.join("index.sqlite"))?;
-    std::fs::write(&st.config_file, serde_json::to_string_pretty(&config)?)?;
+    // Grava ao lado e renomeia: uma queda no meio não deixa a configuração pela metade.
+    let mut tmp = st.config_file.clone().into_os_string();
+    tmp.push(".tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(&config)?)?;
+    std::fs::rename(&tmp, &st.config_file)?;
     *st.store.lock().unwrap() = store;
     *st.cfg.lock().unwrap() = config.clone();
     // Conectores podem ter mudado: o agente recarrega na conversa em andamento.
@@ -1044,12 +1059,32 @@ fn purge_old_audio(sessions: &Path, days: u64) {
 fn setup(app: &AppHandle) -> Result<()> {
     let data = app.path().app_data_dir()?;
     // COPILOT_CONFIG_FILE: só para testes, para não mexer na configuração de verdade.
-    let config_file = std::env::var("COPILOT_CONFIG_FILE").map(PathBuf::from).unwrap_or(app.path().app_config_dir()?.join("config.json"));
+    // Com variáveis de desenvolvimento o arquivo é outro: elas entram em `cfg`, e qualquer
+    // ajuste salvo as gravaria por cima da configuração do app instalado.
+    let dev = ["COPILOT_NOTES_DIR", "COPILOT_GLOSSARY"].iter().any(|v| std::env::var(v).is_ok());
+    let default_file = app.path().app_config_dir()?.join(if dev { "config.dev.json" } else { "config.json" });
+    let config_file = std::env::var("COPILOT_CONFIG_FILE").map(PathBuf::from).unwrap_or(default_file);
     let history_file = config_file.with_extension("history.json");
     std::fs::create_dir_all(&data)?;
     std::fs::create_dir_all(config_file.parent().unwrap())?;
 
-    let mut cfg: Config = std::fs::read_to_string(&config_file).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let mut opening: Vec<String> = vec![]; // problemas da abertura, mostrados no status inicial
+    let loaded = match std::fs::read(&config_file) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(e) => Err(e.to_string()),
+    };
+    // Sem a configuração não se sabe o prazo de retenção escolhido: nada de apagar áudio.
+    let may_purge = loaded.is_ok();
+    let mut cfg = loaded.unwrap_or_else(|e| {
+        eprintln!("configuração ilegível em {}: {e}", config_file.display());
+        let kept = config_file.with_file_name("config.invalid.json");
+        opening.push(match std::fs::copy(&config_file, &kept) {
+            Ok(_) => format!("A configuração estava ilegível e foi guardada em {}. Usando os padrões.", kept.display()),
+            Err(e) => format!("A configuração em {} está ilegível e não consegui guardar uma cópia ({e}). Usando os padrões.", config_file.display()),
+        });
+        Config::default()
+    });
     // Variáveis de ambiente só para desenvolvimento e teste.
     if let Ok(dir) = std::env::var("COPILOT_NOTES_DIR") {
         cfg.notes_dir = dir;
@@ -1062,7 +1097,9 @@ fn setup(app: &AppHandle) -> Result<()> {
     }
     let models = std::env::var("COPILOT_MODELS_DIR").map(PathBuf::from).unwrap_or_else(|_| data.join("models"));
     let store = Store::open(Path::new(&cfg.notes_dir), &data.join("index.sqlite"))?;
-    purge_old_audio(&data.join("sessions"), cfg.audio_retention_days);
+    if may_purge {
+        purge_old_audio(&data.join("sessions"), cfg.audio_retention_days);
+    }
 
     let toggle = MenuItem::with_id(app, "toggle", "Gravar", true, None::<&str>)?;
     let suggest = MenuItem::with_id(app, "suggest", "Sugerir resposta", true, None::<&str>)?;
@@ -1097,7 +1134,7 @@ fn setup(app: &AppHandle) -> Result<()> {
         session: Mutex::new(None),
         busy: AtomicBool::new(false),
         recorded_secs: AtomicU64::new(0),
-        status: Mutex::new(Status { state: "idle", ..Default::default() }),
+        status: Mutex::new(Status { state: "idle", message: (!opening.is_empty()).then(|| opening.join(" ")), ..Default::default() }),
         sidecar,
         toggle,
     });
