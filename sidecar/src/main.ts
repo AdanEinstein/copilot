@@ -246,7 +246,7 @@ O usuário configura o app conversando com você; ele não edita arquivos.
 
 CONECTORES (servidores MCP)
 - Para ligar um sistema (Azure DevOps, Gmail, agenda, Slack...), veja primeiro list_claude_code_connectors: se o servidor já existe no Claude Code desta máquina, proponha um conector com kind "claude-code" e o mesmo name. Para Gmail, Agenda e Drive da conta Claude, proponha claude_connectors: true.
-- Ligar ou desligar claude_connectors reinicia esta conversa: a resposta em curso é interrompida e o histórico se perde. Avise o usuário disso antes de propor e diga para ele mandar uma nova mensagem depois de confirmar.
+- Ligar ou desligar claude_connectors reinicia a conversa depois desta resposta, e o histórico se perde. Avise o usuário disso antes de propor.
 - Se não existir, peça ao usuário o comando ou a URL do servidor MCP que ele quer usar; não invente pacotes nem endereços. Proponha o conector (kind "stdio" com command e args, ou "http" com url) acrescentando-o à lista connectors atual. Tokens entram por request_secret e são referenciados pelo nome em env ou headers.
 - Depois de qualquer mudança em conectores, chame connector_status e diga ao usuário o resultado de cada um: conectado e quantas ferramentas, ou o erro.
 - Ferramentas de conector que alteram algo fora do app (criar item, enviar mensagem, editar arquivo) passam por uma confirmação do usuário feita pelo app. Antes de chamar uma, diga em uma frase o que vai fazer. Se ele recusar, não insista nem tente outro caminho.
@@ -273,8 +273,10 @@ class Session {
   private closed = false;
   private turn?: { resolve: (v: Json) => void; reject: (e: Error) => void; started: number; first?: number; text: string };
   readonly q: Query;
-  /// A conversa acabou (encerrada pelo app ou porque o processo do agente terminou) e não aceita mais turnos.
-  dead = false;
+  private dead = false;
+  /// Resolve ao fechar: solta os turnos que esperavam a vez, para serem recusados na hora.
+  private release = () => {};
+  private released = new Promise<void>((r) => (this.release = r));
   /// Modelo em uso e se os conectores da conta Claude entraram na abertura (só o chat preenche).
   model?: string;
   claude = false;
@@ -289,26 +291,34 @@ class Session {
   }
 
   private async *input(): AsyncGenerator<SDKUserMessage> {
-    while (!this.closed) {
-      while (this.inbox.length) yield this.inbox.shift()!;
-      if (this.closed) return; // encerrada durante o yield: ninguém mais chamaria wake
+    for (;;) {
+      while (this.inbox.length) yield this.inbox.shift()!; // o turno já aceito sai mesmo se a conversa fechou
+      if (this.closed) return;
       await new Promise<void>((r) => (this.wake = r));
     }
   }
 
-  /// Único ponto que encerra a conversa, qualquer que seja o motivo.
+  /// O processo do agente terminou: só aqui a conversa morre, e só falha o turno que ficou sem resposta.
   private end(e: Error) {
     if (this.dead) return;
-    this.dead = this.closed = true;
-    this.wake();
+    this.dead = true;
+    this.close();
     this.turn?.reject(e);
     this.turn = undefined;
+  }
+
+  /// Não aceita mais turnos. O turno em curso termina e o processo do agente sai sozinho.
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    this.wake();
+    this.release();
     this.onEnd();
   }
 
-  /// Encerra a fila de entrada; o processo do agente termina sozinho.
-  close() {
-    this.end(new Error("a conversa foi encerrada"));
+  /// Fechada (pelo app ou porque o processo terminou): quem for mandar um turno abre outra.
+  get ended() {
+    return this.closed;
   }
 
   private async pump() {
@@ -331,8 +341,8 @@ class Session {
 
   /// Envia um turno. Pedidos feitos enquanto outro responde esperam a vez.
   send(content: string | Content): Promise<Json> {
-    if (this.dead) return this.refuse();
-    const turn = this.queue.catch(() => {}).then(() => this.start(content));
+    if (this.closed) return this.refuse();
+    const turn = Promise.race([this.queue.catch(() => {}), this.released]).then(() => this.start(content));
     this.queue = turn;
     return turn;
   }
@@ -340,7 +350,7 @@ class Session {
   private refuse = () => Promise.reject<Json>(new Error("a conversa com o agente foi encerrada; envie de novo"));
 
   private start(content: string | Content): Promise<Json> {
-    if (this.dead) return this.refuse(); // morreu enquanto este turno esperava a vez
+    if (this.closed) return this.refuse(); // fechou enquanto este turno esperava a vez
     return new Promise((resolve, reject) => {
       this.turn = { resolve, reject, started: performance.now(), text: "" };
       const blocks: Content = typeof content === "string" ? [{ type: "text", text: content }] : content;
@@ -574,7 +584,7 @@ const handlers: Record<string, (p: Json) => Promise<any> | any> = {
     const text = p.kind === "briefing" ? BRIEFING : p.kind === "onboarding" ? ONBOARDING : p.text;
     if (typeof p.thread !== "string" || typeof text !== "string" || !text.trim()) throw new Error("chat.send exige thread e text");
     let chat = chats.get(p.thread);
-    if (!chat || chat.dead) chats.set(p.thread, (chat = await openChat(p.thread, p.model, p.today ?? new Date().toISOString().slice(0, 10))));
+    if (!chat || chat.ended) chats.set(p.thread, (chat = await openChat(p.thread, p.model, p.today ?? new Date().toISOString().slice(0, 10))));
     if (p.model && p.model !== chat.model) {
       await chat.q.setModel(p.model);
       chat.model = p.model;
@@ -603,7 +613,7 @@ const handlers: Record<string, (p: Json) => Promise<any> | any> = {
   "live.explain": async (p) => liveSession(p.model).send(await explain(p)),
   "live.followup": (p) => {
     // Sem passar por liveSession: trocar de sessão aqui perderia a ação que está sendo continuada.
-    if (!live || live.session.dead) throw new Error("não há ação ao vivo para continuar");
+    if (!live || live.session.ended) throw new Error("não há ação ao vivo para continuar");
     live.turns++;
     return live.session.send(String(p.text));
   },
