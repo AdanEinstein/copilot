@@ -125,7 +125,7 @@ impl Note {
             self.start,
             self.duration_min,
             self.title,
-            self.summary.trim()
+            escape_headings(self.summary.trim())
         );
         for kind in Kind::ALL {
             md += &format!("\n## {}\n", kind.heading());
@@ -152,8 +152,7 @@ impl Note {
         if !self.actions.is_empty() {
             md += "\n## Ações do copiloto\n";
             for a in &self.actions {
-                // `\#` no começo da linha: texto do modelo não pode abrir uma seção da nota.
-                md += &format!("\n### [{}] {}\n{}\n", clock(a.secs), a.kind, a.text.trim().replace("\n#", "\n\\#"));
+                md += &format!("\n### [{}] {}\n{}\n", clock(a.secs), a.kind, escape_headings(a.text.trim()));
                 if let Some(image) = &a.image {
                     md += &format!("![[{image}]]\n");
                 }
@@ -176,6 +175,8 @@ impl Note {
     /// Lê uma nota escrita por `to_markdown`, tolerando edição manual.
     /// Devolve `None` se o arquivo não for uma nota de reunião.
     pub fn parse(md: &str) -> Option<Note> {
+        // Editores no Windows regravam com BOM e CRLF.
+        let md = md.strip_prefix('\u{feff}').unwrap_or(md).replace("\r\n", "\n");
         let body = md.strip_prefix("---\n")?;
         let (front, body) = body.split_once("\n---\n")?;
         let meta: HashMap<&str, &str> = front.lines().filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim(), v.trim().trim_matches('"'))).collect();
@@ -195,7 +196,7 @@ impl Note {
             } else if let Some(h) = line.strip_prefix("## ") {
                 section = h.trim();
             } else if section == "Resumo" {
-                note.summary += line;
+                note.summary += unescape_heading(line);
                 note.summary += "\n";
             } else if section == "Ações do copiloto" {
                 if let Some((time, kind)) = line.strip_prefix("### [").and_then(|h| h.split_once("] ")) {
@@ -203,7 +204,7 @@ impl Note {
                 } else if let Some(action) = note.actions.last_mut() {
                     match line.strip_prefix("![[").and_then(|l| l.strip_suffix("]]")) {
                         Some(image) => action.image = Some(image.into()),
-                        None => action.text += &format!("{}\n", line.strip_prefix('\\').filter(|l| l.starts_with('#')).unwrap_or(line)),
+                        None => action.text += &format!("{}\n", unescape_heading(line)),
                     }
                 }
             } else if section == "Tela" {
@@ -220,6 +221,15 @@ impl Note {
         note.actions.iter_mut().for_each(|a| a.text = a.text.trim().into());
         Some(note)
     }
+}
+
+/// `\#` no começo da linha: texto do modelo não pode abrir título nem seção da nota.
+fn escape_headings(text: &str) -> String {
+    text.split('\n').map(|l| if l.starts_with('#') { format!("\\{l}") } else { l.into() }).collect::<Vec<_>>().join("\n")
+}
+
+fn unescape_heading(line: &str) -> &str {
+    line.strip_prefix('\\').filter(|l| l.starts_with('#')).unwrap_or(line)
 }
 
 fn parse_clock(time: &str) -> Option<u64> {
@@ -585,6 +595,23 @@ mod tests {
         let note = sample();
         assert_eq!(Note::parse(&note.to_markdown()), Some(note));
         assert_eq!(Note::parse("# nota qualquer do vault\n"), None);
+    }
+
+    #[test]
+    fn parse_accepts_crlf_and_bom() {
+        let note = sample();
+        let md = format!("\u{feff}{}", note.to_markdown().replace('\n', "\r\n"));
+        assert_eq!(Note::parse(&md), Some(note));
+    }
+
+    #[test]
+    fn headings_in_model_text_roundtrip() {
+        let mut note = sample();
+        note.summary = "linha\n# Não é título".into();
+        note.actions[0].text = "## Sugestão\ncorpo".into();
+        let parsed = Note::parse(&note.to_markdown()).unwrap();
+        assert_eq!(parsed.title, "Alinhamento do deploy");
+        assert_eq!(parsed, note);
     }
 
     #[test]
