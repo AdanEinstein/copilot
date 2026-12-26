@@ -11,7 +11,7 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
 import { z } from "zod";
-import { isReadOnlyTool } from "./rules";
+import { connectorNameProblem, isReadOnlyTool } from "./rules";
 
 const PROTOCOL = 1;
 const DEFAULT_MODEL = "claude-opus-5-6";
@@ -323,6 +323,12 @@ async function externalServers() {
   const servers: Record<string, McpServerConfig> = {};
   const problems: string[] = [];
   for (const c of cfg.connectors as Json[]) {
+    // Um conector chamado `app` ou `memoria` tomaria o lugar do servidor interno, liberado por nome.
+    const invalid = connectorNameProblem(c.name);
+    if (invalid) {
+      problems.push(`${c.name}: ${invalid}`);
+      continue;
+    }
     if (c.missing_secrets?.length) problems.push(`${c.name}: falta o segredo ${c.missing_secrets.join(", ")}`);
     if (c.kind === "claude-code") {
       if (installed[c.name]) servers[c.name] = installed[c.name]!;
