@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
 const PROTOCOL: u64 = 1;
@@ -58,25 +58,42 @@ impl Sidecar {
 
     /// Chamada bloqueante. Sobe o sidecar se ele não estiver rodando.
     pub fn call(&self, method: &str, params: Value) -> Result<Value> {
-        let rx = {
+        let (id, rx, pending) = {
             let mut proc = self.proc.lock().unwrap();
             if proc.as_mut().is_none_or(|p| p.child.try_wait().ok().flatten().is_some()) {
                 *proc = Some(self.spawn()?);
             }
-            self.request(proc.as_ref().unwrap(), method, params)?
+            let proc = proc.as_ref().unwrap();
+            let (id, rx) = self.request(proc, method, params)?;
+            (id, rx, proc.pending.clone())
         };
-        let reply = rx.recv().map_err(|_| anyhow!("o agente encerrou durante `{method}`"))?;
+        let reply = match rx.recv_timeout(timeout_for(method)) {
+            Ok(reply) => reply,
+            Err(mpsc::RecvTimeoutError::Disconnected) => bail!("o agente encerrou durante `{method}`"),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                pending.lock().unwrap().remove(&id);
+                // Com a trava de `proc` na mão nenhum pedido novo entra em `pending` até a decisão.
+                let mut proc = self.proc.lock().unwrap();
+                let same_process = proc.as_ref().is_some_and(|p| Arc::ptr_eq(&p.pending, &pending));
+                let still_pending = pending.lock().unwrap().len();
+                if should_kill(still_pending, same_process) {
+                    kill(proc.take());
+                    bail!("o agente não respondeu a tempo (`{method}`) e foi reiniciado");
+                }
+                bail!("o agente não respondeu a tempo (`{method}`)");
+            }
+        };
         *self.last_used.lock().unwrap() = Instant::now();
         reply.map_err(|e| anyhow!(e))
     }
 
-    fn request(&self, proc: &Proc, method: &str, params: Value) -> Result<mpsc::Receiver<Reply>> {
+    fn request(&self, proc: &Proc, method: &str, params: Value) -> Result<(u64, mpsc::Receiver<Reply>)> {
         let id = self.next_id.fetch_add(1, Relaxed);
         let (tx, rx) = mpsc::channel();
         proc.pending.lock().unwrap().insert(id, tx);
         *self.last_used.lock().unwrap() = Instant::now();
         writeln!(proc.stdin.lock().unwrap(), "{}", json!({ "id": id, "method": method, "params": params })).context("escrevendo no agente")?;
-        Ok(rx)
+        Ok((id, rx))
     }
 
     fn spawn(&self) -> Result<Proc> {
@@ -124,8 +141,13 @@ impl Sidecar {
         });
 
         let proc = Proc { child, stdin, pending };
-        let hello = self.request(&proc, "hello", json!({ "protocol": PROTOCOL }))?;
-        hello.recv_timeout(Duration::from_secs(30)).map_err(|_| anyhow!("o agente não respondeu ao iniciar"))?.map_err(|e| anyhow!(e))?;
+        let hello = self.request(&proc, "hello", json!({ "protocol": PROTOCOL })).and_then(|(_, rx)| {
+            rx.recv_timeout(timeout_for("hello")).map_err(|_| anyhow!("o agente não respondeu ao iniciar"))?.map_err(|e| anyhow!(e))
+        });
+        if let Err(e) = hello {
+            kill(Some(proc)); // sem isto o processo ficaria órfão
+            return Err(e);
+        }
         Ok(proc)
     }
 
@@ -144,6 +166,24 @@ impl Sidecar {
     pub fn kill(&self) {
         kill(self.proc.lock().unwrap().take());
     }
+}
+
+/// Quanto esperar pela resposta de cada método antes de dar o agente por travado.
+fn timeout_for(method: &str) -> Duration {
+    Duration::from_secs(match method {
+        "hello" => 30,
+        "extract" => 600,
+        "chat.send" => 900, // um turno pode esperar o usuário em um diálogo de até 300 s
+        "screen.describe" => 90,
+        _ => 120, // inclui os `live.*`
+    })
+}
+
+/// Depois de um estouro de prazo, encerra o agente (a próxima chamada sobe outro) só se ninguém
+/// mais espera resposta dele, para um método menor não derrubar uma extração ou conversa em
+/// andamento, e só se ele ainda é o processo que recebeu o pedido.
+fn should_kill(still_pending: usize, same_process: bool) -> bool {
+    still_pending == 0 && same_process
 }
 
 fn kill(proc: Option<Proc>) {
@@ -172,4 +212,24 @@ fn command() -> Command {
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: sem janela de console piscando
     }
     cmd
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_for_known_methods() {
+        for (method, secs) in [("hello", 30), ("extract", 600), ("chat.send", 900), ("screen.describe", 90), ("live.suggest", 120), ("chat.refresh", 120)] {
+            assert_eq!(timeout_for(method), Duration::from_secs(secs), "{method}");
+        }
+    }
+
+    #[test]
+    fn timeout_kills_only_an_idle_and_current_process() {
+        assert!(should_kill(0, true));
+        assert!(!should_kill(1, true), "outro pedido ainda espera resposta");
+        assert!(!should_kill(0, false), "outra chamada já subiu um processo novo");
+        assert!(!should_kill(1, false));
+    }
 }
