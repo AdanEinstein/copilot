@@ -652,18 +652,8 @@ fn process(app: &AppHandle, rec: Recording) -> Result<(String, Option<String>)> 
 }
 
 /// Troca o arquivo `old` pela nota atualizada (o título pode ter mudado o nome).
-// ponytail: grava antes de apagar; o plano 008 troca por `Store::replace`.
 fn replace(st: &State, old: &str, note: &Note) -> Result<String> {
-    let store = st.store.lock().unwrap();
-    let new = store.save(note)?;
-    // Compara arquivos, não textos: onde maiúscula não diferencia (Windows, macOS), trocar só
-    // a caixa do título grava no mesmo arquivo, e apagar o "antigo" apagaria a nota nova.
-    let stale = store.dir().join(old);
-    if stale.canonicalize()? != store.dir().join(&new).canonicalize()? {
-        std::fs::remove_file(stale)?;
-        store.sync()?;
-    }
-    Ok(new)
+    st.store.lock().unwrap().replace(old, note)
 }
 
 /// Mantém concluído, na lista refeita, o item que já estava: mesmo tipo e mesmo texto ou
