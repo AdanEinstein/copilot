@@ -151,7 +151,9 @@ async function extract(p: Json) {
   if (!transcript) throw new Error("transcrição vazia");
   if (transcript.length > MAX_TRANSCRIPT_CHARS) throw new Error(`transcrição longa demais para uma extração só (${transcript.length} caracteres)`);
 
-  const prompt = `Data da reunião: ${p.date} (${p.weekday ?? ""})\nGlossário: ${(p.glossary ?? []).join(", ") || "(vazio)"}\n\nTranscrição:\n${transcript}`;
+  const screens = ((p.screens ?? []) as { secs: number; text: string }[]).map((s) => `${clock(s.secs)} ${s.text}`).join("\n");
+  const onScreen = screens ? `\n\nO que estava na tela (descrições automáticas, só para contexto; as origens continuam sendo ids de falas):\n${screens}` : "";
+  const prompt = `Data da reunião: ${p.date} (${p.weekday ?? ""})\nGlossário: ${(p.glossary ?? []).join(", ") || "(vazio)"}\n\nTranscrição:\n${transcript}${onScreen}`;
   const q = query({ prompt, options: { ...base(p.model), systemPrompt: EXTRACT_SYSTEM, outputFormat: { type: "json_schema", schema: EXTRACT_SCHEMA } } });
   for await (const m of q) {
     if (m.type !== "result") continue;
@@ -455,13 +457,37 @@ const glossaryLine = (g?: string[]) => (g?.length ? `Glossário (grafia correta 
 
 function suggest(p: Json) {
   const hits = (p.hits as Json[]).map((h) => `- ${h.date} · ${h.title} · ${h.text}  cite: ${cite(h.path, h.block)}`).join("\n");
-  return `SUGERIR RESPOSTA\n\n${glossaryLine(p.glossary)}Memória de reuniões anteriores:\n${hits || "(nada encontrado)"}\n\nTranscrição dos últimos minutos:\n${transcript(p.window)}`;
+  const screen = (p.screen as string[] | undefined)?.length ? `\n\nNa tela agora:\n${(p.screen as string[]).join("\n")}` : "";
+  return `SUGERIR RESPOSTA\n\n${glossaryLine(p.glossary)}Memória de reuniões anteriores:\n${hits || "(nada encontrado)"}${screen}\n\nTranscrição dos últimos minutos:\n${transcript(p.window)}`;
+}
+
+const imageBlock = async (path: string): Promise<Content[number]> => ({
+  type: "image",
+  source: { type: "base64", media_type: "image/png", data: Buffer.from(await Bun.file(path).arrayBuffer()).toString("base64") },
+});
+
+// ---------- contexto de tela ----------
+
+const SCREEN_SYSTEM = `Você recebe capturas da tela do usuário durante uma reunião de trabalho. Para cada uma, diga em até 2 frases, em português do Brasil, o que está visível e importa para a reunião: título e pontos do slide, sistema ou documento aberto, erro, números. Descreva só o que está escrito ou desenhado, sem interpretar nem opinar. Se a tela mostrar apenas a janela da videochamada, a área de trabalho ou nada de relevante, responda só: nada`;
+/// Cada captura entra no contexto como imagem; a sessão é trocada a cada SCREEN_TURNS
+/// para o custo por descrição não crescer com a reunião.
+const SCREEN_TURNS = 8;
+let watcher: { session: Session; turns: number } | null = null;
+
+async function describeScreen(p: Json) {
+  if (!watcher || watcher.turns >= SCREEN_TURNS) {
+    watcher?.session.close();
+    const options = { ...base(p.model || "claude-haiku-5-5"), systemPrompt: SCREEN_SYSTEM, effort: "low" as const };
+    watcher = { session: new Session(() => {}, (input) => query({ prompt: input, options })), turns: 0 };
+  }
+  watcher.turns++;
+  const reply = await watcher.session.send([await imageBlock(p.image), { type: "text", text: "Tela atual." }]);
+  return { text: reply.text };
 }
 
 async function explain(p: Json): Promise<Content> {
-  const bytes = await Bun.file(p.image).arrayBuffer();
   const text = `EXPLICAR TELA\n\n${glossaryLine(p.glossary)}Transcrição dos últimos minutos:\n${transcript(p.window ?? [])}${p.question ? `\n\nPergunta do usuário: ${p.question}` : ""}`;
-  return [{ type: "image", source: { type: "base64", media_type: "image/png", data: Buffer.from(bytes).toString("base64") } }, { type: "text", text }];
+  return [await imageBlock(p.image), { type: "text", text }];
 }
 
 // ---------- métodos ----------
@@ -494,8 +520,10 @@ const handlers: Record<string, (p: Json) => Promise<any> | any> = {
   },
   "live.stop": () => {
     live?.session.close();
-    live = null;
+    watcher?.session.close();
+    live = watcher = null;
   },
+  "screen.describe": describeScreen,
   "chat.interrupt": (p) => chats.get(p.thread)?.q.interrupt(),
   shutdown: () => setTimeout(() => process.exit(0), 10),
 };

@@ -11,6 +11,8 @@ Decisões da Fase 2:
 - **Atalhos das ações ao vivo só durante a gravação**, para não roubar teclas de IDE fora das reuniões.
 - **Ao parar, a nota reaproveita a transcrição ao vivo** em vez de transcrever de novo.
 
+**Fase 4 implementada em 2026-12-25**: contexto de tela periódico (opt-in, só texto na nota), espera da fala antes de sugerir resposta e importação de gravações. Diarização por pessoa, glossário que aprende e título vindo da agenda ficaram de fora, com os motivos em [docs/MEDICOES.md](docs/MEDICOES.md).
+
 **Fase 3 implementada em 2026-12-25**: configuração pelo chat com confirmação e desfazer, segredos no cofre do sistema, conectores MCP, primeiro uso guiado, briefing e lembretes. Decisões:
 
 - **Conectores reaproveitam o Claude Code**: um conector `claude-code` aponta para um servidor MCP já configurado lá, sem copiar comando nem credencial. Servidores novos entram como `stdio` ou `http`, com o usuário informando comando ou URL; o agente não inventa pacotes.

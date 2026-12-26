@@ -38,7 +38,7 @@ mockIPC(
       case "note_get":
         return note;
       case "config_get":
-        return { notes_dir: "~/Documentos/Copilot", model_quality: "claude-opus-5-6", model_live: "claude-haiku-5-5", stt_model: "parakeet", glossary: ["Azure DevOps", "runbook"], audio_retention_days: 7, live_transcription: true, hotkey_record: "Ctrl+Shift+F7", hotkey_suggest: "Ctrl+Shift+F8", hotkey_explain: "Ctrl+Shift+F9", panel_hidden_from_share: true, connectors: [], claude_connectors: false, trusted_tools: [], onboarded: true };
+        return { notes_dir: "~/Documentos/Copilot", model_quality: "claude-opus-5-6", model_live: "claude-haiku-5-5", stt_model: "parakeet", glossary: ["Azure DevOps", "runbook"], audio_retention_days: 7, live_transcription: true, hotkey_record: "Ctrl+Shift+F7", hotkey_suggest: "Ctrl+Shift+F8", hotkey_explain: "Ctrl+Shift+F9", panel_hidden_from_share: true, screen_context: false, screen_interval_secs: 30, connectors: [], claude_connectors: false, trusted_tools: [], onboarded: true };
       case "asks_pending":
         return [];
       case "ask_reply":

@@ -278,3 +278,61 @@ Depois da primeira mudança de configuração o agente anunciava a ação seguin
 | Diálogos de confirmação e de segredo na janela nativa | Conferidos no navegador com dados de exemplo |
 | Teste de áudio e de recorte de tela dentro do primeiro uso | Só o primeiro turno da conversa guiada |
 | Cofre no Windows (Credential Manager) e no macOS (Keychain) | Não |
+
+---
+
+# Fase 4 — tela como contexto e o que mais agrega (2026-12-25)
+
+## O que entrou e por quê
+
+| Adição | Justificativa |
+|---|---|
+| **Contexto de tela periódico** (pedido seu) | O que está no slide muitas vezes não é dito em voz alta. Desligado por padrão; só roda durante uma gravação que você iniciou |
+| **Sugerir resposta espera a fala fechar** | Medido na Fase 2: a pergunta só entra na transcrição ~1,8 s depois do fim da fala. Atalho apertado antes respondia sem ela |
+| **Importar gravação** | Permite validar com uma reunião real gravada em outro lugar (Teams, celular) sem depender do Windows. É o caminho mais curto para fechar a maior pendência da Fase 1 |
+| **Descarte em dois cliques** | O botão usava `confirm()` da webview, que eu nunca vi funcionar na janela nativa |
+
+## O que ficou de fora, e por quê
+
+| Ideia | Motivo |
+|---|---|
+| Separar os "Outros" por pessoa (diarização) | Custa CPU e RAM o tempo todo. Sem uma reunião real transcrita, não sei se o ganho compensa |
+| Glossário que aprende com suas correções | Exige detectar o que você editou em cada nota. Hoje dá para pedir ao copiloto "coloca X no glossário" |
+| Título da reunião vindo da agenda | Depende do conector de agenda, que não foi ligado em teste |
+
+## Contexto de tela: como funciona e o que foi provado
+
+A cada intervalo (30 s por padrão) o app captura a tela inteira, reduz a uma miniatura 32×18 em tons de cinza e compara com a anterior. Só quando mudou a imagem vai ao modelo rápido, que devolve até duas frases. A nota guarda o texto; a imagem fica na pasta da sessão e some com o áudio bruto.
+
+Teste com três quadros prontos (dois iguais, um diferente) no lugar da captura real:
+
+```
+## Tela
+- [00:00:00] Slide "Cronograma do deploy": homologação na quarta, 23/12; produção na quinta, 24/12, às 22h; responsável pelo runbook: Adan.
+- [00:00:12] Slide "Riscos" com dois itens: "Rollback ainda não foi testado" e "Janela de manutenção sem aprovador".
+```
+
+- O quadro repetido não foi enviado.
+- A resposta sugerida passou a dizer "quinta, 24/12, **às 22h**": o horário só existia no slide.
+- A extração recebe as descrições como contexto; as origens dos itens continuam sendo falas.
+
+Custo de referência: tela de 1920×1080 = 2.691 tokens. No pior caso (tela muda a cada 30 s), 120 capturas por hora ≈ US$ 0,03 no Haiku 5.5.
+
+## Espera da fala
+
+Com o pedido feito no instante em que a pergunta terminava, a sugestão veio com a pergunta certa; primeiro token em 1.210 ms (inclui a espera), contra 561 ms quando a fala já estava transcrita. A espera é de no máximo 3 s e só acontece se houve som do sistema nos últimos 1,5 s.
+
+## Importar gravação
+
+Arquivo de 22 s convertido pelo `ffmpeg` e transformado em nota em 10,6 s. Arquivo inexistente devolve "o ffmpeg não conseguiu ler". Limites: precisa do `ffmpeg` instalado; como há uma trilha só, todas as falas entram como "Outros"; data e hora da nota são as da importação.
+
+## Não verificado
+
+| Item | Estado |
+|---|---|
+| Captura real da tela inteira | **Nenhuma das três plataformas.** No Linux o portal pede uma permissão que eu não consigo conceder daqui; Windows (PowerShell) e macOS (`screencapture`) nunca rodaram |
+| Escala de tela no Windows | O PowerShell não é DPI-aware: acima de 100% a imagem sai menor que a tela. Anotado no código |
+| Limiar de "a tela mudou" | Testado com imagens sintéticas. Relógio, cursor e vídeo da chamada podem gerar capturas demais; o limiar é uma constante ajustável |
+| Privacidade da captura | A tela inteira vai para a API quando muda, inclusive o que não é da reunião (chat, e-mail aberto). Por isso é opt-in |
+| Importar formatos de vídeo | Só WAV foi importado |
+| Botões novos na janela nativa | Conferidos por compilação e checagem de tipos, não por clique |

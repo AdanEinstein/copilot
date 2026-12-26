@@ -79,6 +79,13 @@ pub struct Action {
     pub image: Option<String>,
 }
 
+/// O que estava na tela num momento da reunião, descrito em texto (a imagem não é guardada).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Screen {
+    pub secs: u64,
+    pub text: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Note {
     pub title: String,
@@ -91,6 +98,8 @@ pub struct Note {
     pub items: Vec<Item>,
     #[serde(default)]
     pub actions: Vec<Action>,
+    #[serde(default)]
+    pub screens: Vec<Screen>,
     pub lines: Vec<Line>,
 }
 
@@ -150,6 +159,12 @@ impl Note {
                 }
             }
         }
+        if !self.screens.is_empty() {
+            md += "\n## Tela\n";
+            for s in &self.screens {
+                md += &format!("- [{}] {}\n", clock(s.secs), s.text.trim().replace('\n', " "));
+            }
+        }
         md += "\n## Transcrição\n";
         for l in &self.lines {
             // Linha em branco entre falas: no Obsidian cada id de bloco precisa do seu parágrafo.
@@ -190,6 +205,10 @@ impl Note {
                         Some(image) => action.image = Some(image.into()),
                         None => action.text += &format!("{}\n", line.strip_prefix('\\').filter(|l| l.starts_with('#')).unwrap_or(line)),
                     }
+                }
+            } else if section == "Tela" {
+                if let Some((time, text)) = line.strip_prefix("- [").and_then(|l| l.split_once("] ")) {
+                    note.screens.push(Screen { secs: parse_clock(time).unwrap_or(0), text: text.trim().into() });
                 }
             } else if section == "Transcrição" {
                 note.lines.extend(parse_line(line));
@@ -322,6 +341,9 @@ impl Store {
             block.execute(params![path, "", "summary", note.summary])?;
             for l in &note.lines {
                 block.execute(params![path, format!("s{}", l.id), "speech", format!("{}: {}", l.speaker, l.text)])?;
+            }
+            for sc in &note.screens {
+                block.execute(params![path, "", "screen", sc.text])?;
             }
             for a in &note.actions {
                 block.execute(params![path, "", "action", format!("{}: {}", a.kind, a.text)])?;
@@ -502,6 +524,7 @@ mod tests {
                 text: "Pergunta: quando sai o deploy?\nResposta: Na quinta.\n# não é título".into(),
                 image: Some("Reuniões/anexos/tela.png".into()),
             }],
+            screens: vec![Screen { secs: 700, text: "Slide \"Cronograma do deploy\": homologação quarta, produção quinta.".into() }],
             lines: vec![
                 Line { id: 31, secs: 724, speaker: "Outros".into(), text: "a gente move o deploy pra quinta então".into() },
                 Line { id: 35, secs: 850, speaker: "Eu".into(), text: "eu atualizo o runbook até segunda, sem exceção".into() },

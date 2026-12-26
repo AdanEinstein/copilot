@@ -10,7 +10,7 @@
   type Line = { id: number; secs: number; speaker: string; text: string };
   type Note = { title: string; date: string; start: string; duration_min: number; summary: string; items: Item[]; lines: Line[] };
   type Meta = { path: string; date: string; start: string; title: string };
-  type Config = { notes_dir: string; model_quality: string; model_live: string; stt_model: string; glossary: string[]; audio_retention_days: number; live_transcription: boolean; hotkey_record: string; hotkey_suggest: string; hotkey_explain: string; panel_hidden_from_share: boolean; connectors: unknown[]; claude_connectors: boolean; trusted_tools: string[]; onboarded: boolean };
+  type Config = { notes_dir: string; model_quality: string; model_live: string; stt_model: string; glossary: string[]; audio_retention_days: number; live_transcription: boolean; hotkey_record: string; hotkey_suggest: string; hotkey_explain: string; panel_hidden_from_share: boolean; screen_context: boolean; screen_interval_secs: number; connectors: unknown[]; claude_connectors: boolean; trusted_tools: string[]; onboarded: boolean };
   /// Pergunta do agente que só o usuário responde: confirmação ou campo seguro.
   type Ask = { id: number; kind: "confirm" | "secret"; title: string; lines: string[]; allow_always?: boolean };
   type Message = { role: "user" | "assistant"; text: string; meta?: string };
@@ -44,6 +44,8 @@
   let error = $state("");
   let asks = $state<Ask[]>([]);
   let secret = $state("");
+  let importing = $state("");
+  let discarding = $state(false);
 
   const recording = $derived(status.state === "recording" || status.state === "paused");
   const working = $derived(status.state === "transcribing" || status.state === "extracting");
@@ -155,7 +157,18 @@
     </div>
     <button onclick={() => run("record_pause", { paused: status.state !== "paused" })}>{status.state === "paused" ? "Retomar" : "Pausar"}</button>
     <button class="primary" onclick={() => run("record_stop")}>Parar e gerar nota</button>
-    <button class="danger" onclick={() => confirm("Descartar esta gravação? O áudio será apagado.") && run("record_discard")}>Descartar</button>
+    {#if discarding}
+      <!-- Confirmação em dois cliques, sem depender de diálogo nativo da webview. -->
+      <button
+        class="danger"
+        onclick={() => {
+          discarding = false;
+          run("record_discard");
+        }}>Apagar o áudio</button>
+      <button onclick={() => (discarding = false)}>Manter</button>
+    {:else}
+      <button class="danger" onclick={() => (discarding = true)}>Descartar</button>
+    {/if}
   {:else}
     <button class="record" disabled={working} onclick={() => run("record_start")}>● Gravar reunião</button>
     <span class={["state", { error: status.state === "error" }]}>{LABEL[status.state] ?? status.state}</span>
@@ -183,6 +196,17 @@
     {:else}
       <p class="empty">Nenhuma nota ainda. Grave uma reunião para começar.</p>
     {/each}
+    <form
+      class="import"
+      onsubmit={async (e) => {
+        e.preventDefault();
+        await run("import_audio", { path: importing.trim() });
+        if (!error) importing = "";
+      }}
+    >
+      <label>Importar gravação (caminho do arquivo de áudio ou vídeo)<input bind:value={importing} placeholder="/caminho/reuniao.mp4" /></label>
+      <button disabled={!importing.trim() || recording || working}>Importar</button>
+    </form>
   </nav>
 
   <article>
@@ -310,6 +334,8 @@
       <label>Apagar o áudio bruto depois de (dias)<input type="number" min="0" bind:value={config.audio_retention_days} /></label>
       <label class="check"><input type="checkbox" bind:checked={config.live_transcription} /> Transcrever durante a reunião (necessário para sugerir resposta e explicar tela)</label>
       <label class="check"><input type="checkbox" bind:checked={config.panel_hidden_from_share} /> Esconder o painel do compartilhamento de tela (Windows)</label>
+      <label class="check"><input type="checkbox" bind:checked={config.screen_context} /> Usar a tela como contexto: durante a gravação, captura a tela a cada intervalo e guarda só uma descrição em texto do que mudou</label>
+      <label>Intervalo entre capturas de tela (segundos)<input type="number" min="5" bind:value={config.screen_interval_secs} /></label>
       <label>Atalho: gravar e parar<input bind:value={config.hotkey_record} /></label>
       <label>Atalho: sugerir resposta<input bind:value={config.hotkey_suggest} /></label>
       <label>Atalho: explicar área da tela<input bind:value={config.hotkey_explain} /></label>

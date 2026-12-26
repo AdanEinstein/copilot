@@ -727,6 +727,7 @@ dependencies = [
  "audio",
  "chrono",
  "keyring",
+ "png",
  "serde",
  "serde_json",
  "store",
