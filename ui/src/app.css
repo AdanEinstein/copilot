@@ -8,6 +8,7 @@
   --line: light-dark(#e3e1dc, #34373b);
   --accent: light-dark(#2f5fd0, #8ab0ff);
   --rec: #dc2626;
+  --error: light-dark(#dc2626, #f87171); /* só texto: o --rec não tem contraste no escuro */
   --hit: light-dark(#fff3c4, #4a3f12);
   font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
 }
@@ -70,6 +71,11 @@ button.primary {
 
 button.danger {
   color: var(--rec);
+}
+
+/* Cobre toda a largura do botão que substitui ("Descartar", "Apagar"). */
+button.keep {
+  min-width: 100px;
 }
 
 button.record {
@@ -162,7 +168,7 @@ header {
 
 .state.error,
 .banner.error {
-  color: var(--rec);
+  color: var(--error);
 }
 
 .banner {
@@ -266,6 +272,10 @@ li.done {
   scroll-margin: 80px;
 }
 
+.line.agent {
+  white-space: pre-line; /* quebras de linha do agente, sem os espaços do template */
+}
+
 .line.hit {
   background: var(--hit);
 }
@@ -321,11 +331,15 @@ aside form {
   inset: 0;
   display: grid;
   place-items: center;
+  overflow: auto;
+  padding: 16px;
   background: rgb(0 0 0 / 0.45);
 }
 
 .settings {
   width: min(560px, 92vw);
+  max-height: calc(100vh - 32px);
+  overflow: auto;
   padding: 4px 18px 8px;
   border-radius: 10px;
   background: var(--panel);
@@ -342,6 +356,12 @@ aside form {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+
+.settings .error {
+  justify-content: flex-start;
+  color: var(--error);
+  overflow-wrap: anywhere;
 }
 
 .settings label.check {
@@ -392,7 +412,7 @@ aside form {
 }
 
 .panel .error {
-  color: var(--rec);
+  color: var(--error);
 }
 
 .panel form {
@@ -432,7 +452,13 @@ nav .import input {
   margin: 4px 0 6px;
 }
 
-nav .import button {
+nav .pending {
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+
+nav .import button,
+nav .pending button {
   display: inline-block;
   width: auto;
   border-color: var(--line);
