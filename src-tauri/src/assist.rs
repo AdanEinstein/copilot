@@ -15,7 +15,7 @@ use audio::{Bus, Capture, Track};
 use serde_json::{Map, Value, json};
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::{Config, State};
+use crate::{Config, Connector, State};
 
 const KEYRING_SERVICE: &str = "copilot-reunioes";
 const HISTORY_LIMIT: usize = 20;
@@ -124,7 +124,33 @@ fn change(app: &AppHandle, title: &str, build: &dyn Fn(&Config) -> Result<Config
     Ok(json!({ "applied": true, "changed": lines, "problems": problems, "can_undo": !past.is_empty() }))
 }
 
-fn propose(app: &AppHandle, changes: &Map<String, Value>) -> Result<Value> {
+/// Limites do que o agente pode propor, além da confirmação do usuário.
+fn guard(old: &Config, new: &mut Config) -> Result<()> {
+    for (i, Connector { name, .. }) in new.connectors.iter().enumerate() {
+        let valid = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') && !name.contains("__");
+        // `app` e `memoria` são os servidores internos do agente: um conector homônimo os substituiria.
+        if !valid || name == "app" || name == "memoria" {
+            bail!("nome de conector inválido: {name}");
+        }
+        if new.connectors[..i].iter().any(|c| c.name == *name) {
+            bail!("nome de conector repetido: {name}");
+        }
+    }
+    if new.trusted_tools.iter().any(|t| !old.trusted_tools.contains(t)) {
+        bail!("ferramentas confiáveis só entram pelo botão \"Sempre permitir\" do diálogo de confirmação");
+    }
+    // A confiança era no conector como estava: se ele saiu ou aponta para outro lugar, ela cai.
+    for was in &old.connectors {
+        let same = |c: &Connector| c.name == was.name && c.kind == was.kind && c.command == was.command && c.args == was.args && c.url == was.url;
+        if !new.connectors.iter().any(same) {
+            let prefix = format!("mcp__{}__", was.name);
+            new.trusted_tools.retain(|t| !t.starts_with(&prefix));
+        }
+    }
+    Ok(())
+}
+
+fn propose(app: &AppHandle,changes: &Map<String, Value>) -> Result<Value> {
     let build = |cfg: &Config| -> Result<Config> {
         let mut next = json!(cfg);
         for (key, value) in changes {
@@ -134,7 +160,9 @@ fn propose(app: &AppHandle, changes: &Map<String, Value>) -> Result<Value> {
             next[key] = value.clone();
         }
         // Desserializar valida os tipos: valor malformado não chega a virar configuração.
-        serde_json::from_value(next).context("valor inválido para a configuração")
+        let mut next: Config = serde_json::from_value(next).context("valor inválido para a configuração")?;
+        guard(cfg, &mut next)?;
+        Ok(next)
     };
     change(app, "O copiloto quer alterar a configuração", &build, false)
 }
