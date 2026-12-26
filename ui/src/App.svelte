@@ -1,5 +1,6 @@
 <!-- Janela principal: gravação, notas, busca e chat. -->
 <script lang="ts">
+  import { getVersion } from "@tauri-apps/api/app";
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { onMount, tick } from "svelte";
@@ -68,6 +69,7 @@
   let hotkey = $state(""); // atalho de gravar, para mostrar nos botões
   let error = $state("");
   let notice = $state(""); // aviso que não é erro; some no próximo comando ou status
+  let update = $state(""); // versão mais nova publicada no GitHub; vazio quando não há
   let asks = $state<Ask[]>([]);
   let secret = $state("");
   let reveal = $state(false); // mostra o segredo digitado
@@ -98,6 +100,27 @@
     } catch (e) {
       error = String(e);
     }
+  }
+
+  const REPO = "AdanEinstein/copilot";
+
+  /// Avisa quando o GitHub tem uma release mais nova que este app. Sem rede ou sem resposta, fica quieto.
+  // ponytail: só avisa e abre o download; instalar sozinho pede o plugin updater do Tauri e uma chave de assinatura.
+  // Roda a cada abertura da janela; a API sem login aceita 60 consultas por hora por IP.
+  async function checkUpdate() {
+    try {
+      const res = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`);
+      if (!res.ok) return;
+      const latest = String((await res.json()).tag_name).replace(/^v/, "");
+      if (/^\d+(\.\d+)*$/.test(latest) && latest.localeCompare(await getVersion(), undefined, { numeric: true }) > 0) update = latest;
+    } catch {}
+  }
+
+  /// Windows e macOS têm um instalador só: baixa direto. No Linux a pessoa escolhe entre .deb e AppImage na página da release.
+  function download() {
+    const ua = navigator.userAgent;
+    const file = ua.includes("Windows") ? "/download/Copilot-windows-x64-setup.exe" : ua.includes("Macintosh") ? "/download/Copilot-macos-arm64.dmg" : "";
+    run("plugin:opener|open_url", { url: `https://github.com/${REPO}/releases/latest${file}` });
   }
 
   /// O núcleo sabe quanto já foi gravado; o contador da janela só preenche entre um status e outro.
@@ -358,6 +381,7 @@
         if (busy && last?.role === "assistant") last.text += e.payload.text;
       }),
     ];
+    checkUpdate();
     run<Status>("status").then((s) => s && applyStatus(s));
     run<Ask[]>("asks_pending").then((pending) => pending?.forEach((a) => asks.some((x) => x.id === a.id) || asks.push(a)));
     run<Config>("config_get").then((c) => {
@@ -445,6 +469,14 @@
   <p class={["banner", { error: bad }]} role={bad ? "alert" : "status"}>
     <span>{#if bad}<strong>Erro:</strong> {/if}{error || notice || status.message}</span>
     {#if error || notice}<button class="small" onclick={() => (error = notice = "")}>Fechar</button>{/if}
+  </p>
+{/if}
+
+{#if update}
+  <p class="banner" role="status">
+    <span>Saiu a versão {update} do Copilot.</span>
+    <button class="small primary" onclick={download}>Baixar atualização</button>
+    <button class="small" onclick={() => (update = "")}>Depois</button>
   </p>
 {/if}
 

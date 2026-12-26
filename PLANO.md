@@ -36,6 +36,7 @@ Publicação, decidida em 2026-12-26:
 - **Disparo manual na `main`, com a tag como entrada**: cache de build criado por uma tag não é visto pela tag seguinte; rodando na `main`, o cache do Rust serve de uma release para a outra.
 - **macOS com assinatura ad-hoc** (`signingIdentity: "-"`) e `Info.plist` com as chaves de microfone e de áudio do sistema. Sem conta de desenvolvedor da Apple o usuário ainda precisa liberar o app no primeiro uso. Segue não validado em máquina real.
 - **Página de divulgação em `docs/`**, servida pelo GitHub Pages direto da `main`, sem etapa de build.
+- **Aviso de versão nova, sem instalar sozinho**: ao abrir a janela, a interface consulta `releases/latest` na API pública do GitHub e, se a tag for maior que a versão do app, mostra uma faixa com "Baixar atualização" (instalador direto no Windows e no macOS; página da release no Linux, onde há `.deb` e AppImage). O updater do Tauri ficou de fora: pede chave de assinatura própria, artefatos extras no release e não atualiza `.deb`. Quem está na 0.1.0 não recebe o aviso: a checagem entrou na 0.2.0.
 
 Desvios em relação ao texto abaixo, decididos durante a implementação:
 
