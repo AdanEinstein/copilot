@@ -524,6 +524,17 @@ unsafe extern "C" {
     fn malloc_trim(pad: usize) -> i32;
 }
 
+/// Marca, na pasta da sessão, que a nota existe (guarda o caminho dela). Sem o marcador o
+/// áudio nunca é apagado sozinho e a sessão aparece em `sessions_pending`.
+const NOTE_MARKER: &str = "nota.txt";
+
+/// Duração pelo tamanho do maior WAV (16 kHz, 16 bits, mono; 44 bytes de cabeçalho),
+/// arredondada para cima: 0 quer dizer que não há áudio.
+fn wav_minutes(dir: &Path) -> u32 {
+    let bytes = Track::ALL.iter().filter_map(|t| std::fs::metadata(dir.join(t.file())).ok()).map(|m| m.len().saturating_sub(44)).max().unwrap_or(0);
+    (bytes as f64 / (RATE as f64 * 2.0) / 60.0).ceil() as u32
+}
+
 /// Transcreve, salva a nota só com a transcrição e depois tenta a extração.
 /// Devolve o caminho da nota e, se a gravação ou a extração falhou, o aviso.
 fn process(app: &AppHandle, rec: Recording) -> Result<(String, Option<String>)> {
@@ -532,9 +543,7 @@ fn process(app: &AppHandle, rec: Recording) -> Result<(String, Option<String>)> 
     let (dir, started) = (&rec.dir, rec.started);
     set_status(app, "transcribing", None, None);
 
-    // Duração pelo tamanho do WAV (16 kHz, 16 bits, mono; 44 bytes de cabeçalho).
-    let bytes = Track::ALL.iter().filter_map(|t| std::fs::metadata(dir.join(t.file())).ok()).map(|m| m.len().saturating_sub(44)).max().unwrap_or(0);
-    let secs = bytes as f64 / (RATE as f64 * 2.0);
+    let duration_min = wav_minutes(dir);
     let segments = match rec.segments {
         // Com a transcrição ao vivo ligada o trabalho já foi feito durante a reunião.
         Some(segments) => segments,
@@ -578,7 +587,7 @@ fn process(app: &AppHandle, rec: Recording) -> Result<(String, Option<String>)> 
         title: format!("Reunião de {}", started.format("%d-%m-%Y %Hh%M")),
         date: started.format("%Y-%m-%d").to_string(),
         start: started.format("%H:%M").to_string(),
-        duration_min: (secs / 60.0).ceil() as u32,
+        duration_min,
         actions,
         screens: rec.screens,
         lines,
@@ -586,6 +595,7 @@ fn process(app: &AppHandle, rec: Recording) -> Result<(String, Option<String>)> 
     };
     // Salva antes de chamar o modelo: sem rede, a transcrição já está garantida.
     let raw = st.store.lock().unwrap().save(&note)?;
+    let _ = std::fs::write(dir.join(NOTE_MARKER), &raw);
 
     set_status(app, "extracting", None, None);
     match extract(app, &cfg, &mut note).and_then(|()| replace(&st, &raw, &note)) {
@@ -687,6 +697,93 @@ fn convert(path: &str, dir: &Path) -> Result<()> {
         Ok(_) => bail!("o ffmpeg não conseguiu ler {path}"),
         Err(_) => bail!("para importar gravações é preciso ter o ffmpeg instalado"),
     }
+}
+
+// ---------- sessões sem nota ----------
+
+#[derive(Serialize)]
+struct PendingSession {
+    name: String,
+    /// `AAAA-MM-DD HH:MM`
+    started: String,
+    minutes: u32,
+}
+
+/// Início da gravação, pelos 15 primeiros caracteres do nome da pasta.
+fn session_started(name: &str) -> Option<DateTime<Local>> {
+    chrono::NaiveDateTime::parse_from_str(name.get(..15)?, "%Y%m%d-%H%M%S").ok()?.and_local_timezone(Local).earliest()
+}
+
+/// O nome vem da interface e vira caminho a ler ou apagar: tem que ser uma pasta de `sessions`.
+/// "." passaria pela checagem de ".." e apagaria todas; ":" troca de unidade no Windows.
+fn valid_session_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && !name.contains("..") && !name.contains(['/', '\\', ':'])
+}
+
+/// Gravações com áudio em disco que não viraram nota, da mais nova para a mais antiga.
+#[tauri::command(async)]
+fn sessions_pending(app: AppHandle) -> Vec<PendingSession> {
+    let st = app.state::<State>();
+    let active = {
+        let session = st.session.lock().unwrap();
+        // A sessão em processamento também está sem marcador: não é pendência ainda.
+        if st.busy.load(Relaxed) {
+            return vec![];
+        }
+        session.as_ref().map(|s| s.dir.clone())
+    };
+    let Ok(entries) = std::fs::read_dir(st.data.join("sessions")) else { return vec![] };
+    let mut pending: Vec<PendingSession> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|dir| dir.is_dir() && Some(dir) != active.as_ref() && !dir.join(NOTE_MARKER).exists())
+        .filter_map(|dir| {
+            let (name, minutes) = (dir.file_name()?.to_str()?.to_owned(), wav_minutes(&dir));
+            let started = session_started(&name).map(|d| d.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default();
+            (minutes > 0).then_some(PendingSession { name, started, minutes })
+        })
+        .collect();
+    pending.sort_by(|a, b| b.name.cmp(&a.name));
+    pending
+}
+
+/// Refaz a nota a partir do áudio que ficou em disco.
+#[tauri::command(async)]
+fn session_reprocess(app: AppHandle, name: String) -> Cmd<()> {
+    let st = app.state::<State>();
+    let dir = st.data.join("sessions").join(&name);
+    if !valid_session_name(&name) || !dir.is_dir() {
+        return Err(format!("sessão não encontrada: {name}"));
+    }
+    {
+        let session = st.session.lock().unwrap();
+        if session.is_some() || st.busy.swap(true, Relaxed) {
+            return Err("termine a gravação ou a nota em andamento antes de refazer esta".into());
+        }
+    }
+    set_status(&app, "transcribing", None, None);
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let started = session_started(&name).unwrap_or_else(Local::now);
+        let rec = Recording { dir, started, segments: None, actions: vec![], screens: vec![], warning: None };
+        conclude_note(&app, process(&app, rec));
+    });
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn session_delete(app: AppHandle, name: String) -> Cmd<()> {
+    if !valid_session_name(&name) {
+        return Err(format!("sessão não encontrada: {name}"));
+    }
+    let st = app.state::<State>();
+    let dir = st.data.join("sessions").join(&name);
+    // Segura `session` até o fim: nada começa a usar a pasta enquanto ela é apagada.
+    let session = st.session.lock().unwrap();
+    if st.busy.load(Relaxed) || session.as_ref().is_some_and(|s| s.dir == dir) {
+        return Err("esta gravação pode estar em uso; espere terminar para apagar".into());
+    }
+    std::fs::remove_dir_all(&dir).map_err(|e| format!("apagando {}: {e}", dir.display()))
 }
 
 // ---------- notas ----------
@@ -1014,6 +1111,25 @@ fn act(app: &AppHandle, what: &'static str) {
     });
 }
 
+/// Sai pela bandeja, a não ser que isso perca uma gravação ou nota em andamento.
+/// Em outra thread porque trava `session` (veja `State`).
+fn try_quit(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let st = app.state::<State>();
+        let in_use = {
+            let session = st.session.lock().unwrap();
+            session.is_some() || st.busy.load(Relaxed)
+        };
+        if in_use {
+            show_window(&app);
+            notice(&app, "Há uma gravação ou nota em andamento. Pare ou descarte antes de sair.".into());
+        } else {
+            app.exit(0);
+        }
+    });
+}
+
 /// (Re)registra os atalhos globais. Devolve os problemas, em texto, para mostrar ao usuário.
 /// Os atalhos das ações ao vivo só existem enquanto grava: fora da reunião eles não
 /// roubam teclas de outros programas (Ctrl+Shift+F8/F9 são usados por IDEs).
@@ -1042,12 +1158,13 @@ fn register_hotkeys(app: &AppHandle, cfg: &Config) -> Vec<String> {
     problems
 }
 
-/// Apaga o áudio bruto das sessões mais antigas que o prazo de retenção.
-fn purge_old_audio(sessions: &Path, days: u64) {
+/// Apaga o áudio bruto das sessões cuja nota foi gerada há mais que o prazo de retenção.
+/// Sessão sem nota fica, porque o áudio é tudo o que resta dela. `skip` é a sessão ativa.
+fn purge_old_audio(sessions: &Path, days: u64, skip: Option<&Path>) {
     let Ok(entries) = std::fs::read_dir(sessions) else { return };
     let limit = Duration::from_secs(days * 86_400);
-    for entry in entries.flatten() {
-        let age = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| SystemTime::now().duration_since(t).ok());
+    for entry in entries.flatten().filter(|e| Some(e.path().as_path()) != skip) {
+        let age = std::fs::metadata(entry.path().join(NOTE_MARKER)).and_then(|m| m.modified()).ok().and_then(|t| SystemTime::now().duration_since(t).ok());
         if age.is_some_and(|a| a > limit) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
@@ -1105,7 +1222,7 @@ fn setup(app: &AppHandle) -> Result<()> {
         }
     };
     if may_purge {
-        purge_old_audio(&data.join("sessions"), cfg.audio_retention_days);
+        purge_old_audio(&data.join("sessions"), cfg.audio_retention_days, None);
     }
 
     let toggle = MenuItem::with_id(app, "toggle", "Gravar", true, None::<&str>)?;
@@ -1122,7 +1239,7 @@ fn setup(app: &AppHandle) -> Result<()> {
         "suggest" => act(app, "suggest"),
         "explain" => act(app, "explain"),
         "open" => show_window(app),
-        "quit" => app.exit(0),
+        "quit" => try_quit(app),
         _ => {}
     })
     .build(app)?;
@@ -1155,6 +1272,7 @@ fn setup(app: &AppHandle) -> Result<()> {
     }
 
     // Lembrete de prazos: ao abrir e depois a cada hora, no máximo um aviso por dia.
+    // A limpeza do áudio vai junto: o app pode passar semanas aberto na bandeja.
     let reminders = app.clone();
     std::thread::spawn(move || {
         let mut notified = String::new();
@@ -1164,6 +1282,12 @@ fn setup(app: &AppHandle) -> Result<()> {
                 notified = today;
             }
             std::thread::sleep(Duration::from_secs(3600));
+            let st = reminders.state::<State>();
+            if may_purge && !st.busy.load(Relaxed) {
+                let days = st.cfg.lock().unwrap().audio_retention_days;
+                let active = st.session.lock().unwrap().as_ref().map(|s| s.dir.clone());
+                purge_old_audio(&st.data.join("sessions"), days, active.as_deref());
+            }
         }
     });
 
@@ -1337,6 +1461,9 @@ pub fn run() {
             asks_pending,
             ask_reply,
             import_audio,
+            sessions_pending,
+            session_reprocess,
+            session_delete,
             selftest_ui
         ])
         .build(tauri::generate_context!())
