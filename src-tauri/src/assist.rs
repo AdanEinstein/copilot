@@ -334,7 +334,7 @@ fn capture_test(app: &AppHandle, what: &str) -> Result<Value> {
 
 /// Quantas tarefas e pendências abertas vencem até hoje (inclui atrasadas).
 pub fn due_count(app: &AppHandle, today: &str) -> Result<usize> {
-    let filter = serde_json::from_value(json!({ "due_to": today }))?;
+    let filter = serde_json::from_value(json!({ "due_to": today, "limit": 10_000 }))?;
     let rows = app.state::<State>().store.lock().unwrap().items(&filter)?;
     Ok(rows.iter().filter(|r| r.item.due.is_some()).count())
 }
