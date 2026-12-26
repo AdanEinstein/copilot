@@ -187,14 +187,13 @@ fn guard(old: &Config, new: &mut Config) -> Result<()> {
     if new.trusted_tools.iter().any(|t| !old.trusted_tools.contains(t)) {
         bail!("ferramentas confiáveis só entram pelo botão \"Sempre permitir\" do diálogo de confirmação");
     }
-    // A confiança era no conector como estava: se ele saiu ou aponta para outro lugar, ela cai.
-    for was in &old.connectors {
-        let same = |c: &Connector| c.name == was.name && c.kind == was.kind && c.command == was.command && c.args == was.args && c.url == was.url;
-        if !new.connectors.iter().any(same) {
-            let prefix = format!("mcp__{}__", was.name);
-            new.trusted_tools.retain(|t| !t.starts_with(&prefix));
-        }
-    }
+    // A confiança era no conector como estava: se ele saiu, mudou ou acabou de chegar (e pode ser
+    // homônimo de um já removido), ela cai.
+    let same = |a: &Connector, b: &Connector| a.name == b.name && a.kind == b.kind && a.command == b.command && a.args == b.args && a.url == b.url;
+    let gone = old.connectors.iter().filter(|o| !new.connectors.iter().any(|n| same(o, n)));
+    let arrived = new.connectors.iter().filter(|n| !old.connectors.iter().any(|o| same(o, n)));
+    let prefixes: Vec<String> = gone.chain(arrived).map(|c| format!("mcp__{}__", c.name)).collect();
+    new.trusted_tools.retain(|t| !prefixes.iter().any(|p| t.starts_with(p)));
     Ok(())
 }
 
@@ -410,5 +409,13 @@ mod tests {
         let mut new = with(vec![stdio("muda", "b", &[]), stdio("fica", "a", &[])], &trusted);
         guard(&old, &mut new).unwrap();
         assert_eq!(new.trusted_tools, ["mcp__fica__x"]);
+    }
+
+    #[test]
+    fn guard_prunes_leftover_trust_of_new_connector() {
+        let old = with(vec![], &["mcp__volta__x"]);
+        let mut new = with(vec![stdio("volta", "a", &[])], &["mcp__volta__x"]);
+        guard(&old, &mut new).unwrap();
+        assert!(new.trusted_tools.is_empty());
     }
 }
