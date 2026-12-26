@@ -631,4 +631,31 @@ mod tests {
         assert!(store.list().unwrap().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn sync_survives_bad_files_and_remembers_skipped() {
+        let dir = temp();
+        let (vault, index) = (dir.join("vault"), dir.join("data/index.sqlite"));
+        let store = Store::open(&vault, &index).unwrap();
+        store.save(&sample()).unwrap();
+        std::fs::write(vault.join("ruim.md"), [0xE7, 0xE3, 0x6F]).unwrap(); // não é UTF-8
+        std::fs::write(vault.join("pessoal.md"), "# nota qualquer do vault\n").unwrap();
+        std::fs::create_dir_all(vault.join(".obsidian")).unwrap();
+        std::fs::write(vault.join(".obsidian/x.md"), sample().to_markdown()).unwrap();
+        drop(store);
+
+        let store = Store::open(&vault, &index).unwrap();
+        assert_eq!(store.list().unwrap().len(), 1);
+        assert_eq!(store.sync().unwrap(), 0);
+        let skipped: Vec<String> = store
+            .db
+            .prepare("SELECT path FROM skipped ORDER BY path")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(skipped, ["pessoal.md", "ruim.md"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
