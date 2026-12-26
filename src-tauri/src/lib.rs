@@ -145,6 +145,8 @@ struct Recording {
     segments: Option<Vec<stt::Segment>>,
     actions: Vec<Action>,
     screens: Vec<Screen>,
+    /// Problema da gravação que não impede a nota, mas o usuário precisa saber.
+    warning: Option<String>,
 }
 
 /// Janela de transcrição enviada às ações ao vivo, em segundos.
@@ -254,7 +256,9 @@ fn start(app: &AppHandle) -> Result<()> {
         Live { segments, worker }
     });
     let (wav_rx, level_rx, out) = (bus.subscribe(), bus.subscribe(), dir.clone());
-    let writer = std::thread::spawn(move || audio::record_wav(wav_rx, &out));
+    let writer_dead = Arc::new(AtomicBool::new(false));
+    let dead = writer_dead.clone();
+    let writer = std::thread::spawn(move || audio::record_wav(wav_rx, &out).inspect_err(|_| dead.store(true, Relaxed)));
     let (meter, began, heard) = (app.clone(), Instant::now(), Arc::new(AtomicU64::new(0)));
     let loud = heard.clone();
     std::thread::spawn(move || {
@@ -292,6 +296,8 @@ fn start(app: &AppHandle) -> Result<()> {
     }
     let has_live = live.is_some();
     let (screens, paused, stopped) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (watched, errors, over) = (app.clone(), capture.errors.clone(), stopped.clone());
+    std::thread::spawn(move || watch_audio(&watched, has_live, &errors, &writer_dead, &over));
     let watch = cfg.screen_context || std::env::var("COPILOT_SCREEN_CONTEXT").is_ok();
     if watch && live.is_some() {
         let (app, dir, model, interval) = (app.clone(), dir.clone(), cfg.model_live.clone(), cfg.screen_interval_secs.max(5));
@@ -307,6 +313,30 @@ fn start(app: &AppHandle) -> Result<()> {
         register_hotkeys(app, &cfg); // liga os atalhos das ações ao vivo
     }
     Ok(())
+}
+
+/// Vigia da gravação: avisa uma vez, durante a reunião, se o disco ou a captura falhar.
+fn watch_audio(app: &AppHandle, live: bool, errors: &AtomicU64, writer_dead: &AtomicBool, stopped: &AtomicBool) {
+    let disk = if live {
+        "O áudio parou de ser gravado em disco (disco cheio?). A transcrição ao vivo continua: pare a reunião para salvar a nota."
+    } else {
+        "O áudio parou de ser gravado em disco (disco cheio?). A transcrição ao vivo está desligada: o que for dito daqui em diante não será guardado."
+    };
+    let (mut disk_warned, mut capture_warned) = (false, false);
+    loop {
+        std::thread::sleep(Duration::from_secs(2));
+        if stopped.load(Relaxed) {
+            return;
+        }
+        if !disk_warned && writer_dead.load(Relaxed) {
+            disk_warned = true;
+            notice(app, disk.into());
+        }
+        if !capture_warned && errors.load(Relaxed) > 0 {
+            capture_warned = true;
+            notice(app, "Problema na captura de áudio (dispositivo desconectado?). Confira o microfone e a saída de som.".into());
+        }
+    }
 }
 
 /// Contexto de tela: a cada intervalo captura a tela inteira e, só quando ela mudou,
@@ -381,7 +411,11 @@ fn finish(app: &AppHandle) -> Result<Recording> {
     if st.sidecar.running() {
         let _ = st.sidecar.call("live.stop", json!({}));
     }
-    s.writer.join().map_err(|_| anyhow!("o gravador de áudio falhou"))??;
+    let writer_error = match s.writer.join() {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(format!("{e:#}")),
+        Err(_) => Some("o gravador de áudio falhou".into()),
+    };
     // O barramento fechou: a transcrição ao vivo termina as falas pendentes e encerra.
     let segments = s.live.and_then(|l| match l.worker.join() {
         Ok(Ok(())) => Some(std::mem::take(&mut *l.segments.lock().unwrap())),
@@ -393,7 +427,12 @@ fn finish(app: &AppHandle) -> Result<Recording> {
     });
     let actions = std::mem::take(&mut *s.actions.lock().unwrap());
     let screens = std::mem::take(&mut *s.screens.lock().unwrap());
-    Ok(Recording { dir: s.dir, started: s.started, segments, actions, screens })
+    let warning = match writer_error {
+        Some(e) if segments.is_none() => bail!("o áudio não foi gravado por inteiro: {e}; o que sobrou está em {}", s.dir.display()),
+        Some(e) => Some(format!("O áudio em disco ficou incompleto ({e}); a nota veio da transcrição ao vivo.")),
+        None => None,
+    };
+    Ok(Recording { dir: s.dir, started: s.started, segments, actions, screens, warning })
 }
 
 fn stop(app: &AppHandle) -> Result<()> {
@@ -469,7 +508,7 @@ unsafe extern "C" {
 }
 
 /// Transcreve, salva a nota só com a transcrição e depois tenta a extração.
-/// Devolve o caminho da nota e, se a extração falhou, o aviso.
+/// Devolve o caminho da nota e, se a gravação ou a extração falhou, o aviso.
 fn process(app: &AppHandle, rec: Recording) -> Result<(String, Option<String>)> {
     let st = app.state::<State>();
     let cfg = st.cfg.lock().unwrap().clone();
@@ -533,8 +572,11 @@ fn process(app: &AppHandle, rec: Recording) -> Result<(String, Option<String>)> 
 
     set_status(app, "extracting", None, None);
     match extract(app, &cfg, &mut note).and_then(|()| replace(&st, &raw, &note)) {
-        Ok(path) => Ok((path, None)),
-        Err(e) => Ok((raw, Some(format!("Nota salva só com a transcrição; a extração falhou: {e:#}. Use \"Extrair de novo\".")))),
+        Ok(path) => Ok((path, rec.warning)),
+        Err(e) => {
+            let failed = format!("Nota salva só com a transcrição; a extração falhou: {e:#}. Use \"Extrair de novo\".");
+            Ok((raw, Some(rec.warning.into_iter().chain([failed]).collect::<Vec<_>>().join(" "))))
+        }
     }
 }
 
@@ -609,7 +651,7 @@ fn import_audio(app: AppHandle, path: String) -> Cmd<()> {
     }
     let app = app.clone();
     std::thread::spawn(move || {
-        let rec = Recording { dir, started, segments: None, actions: vec![], screens: vec![] };
+        let rec = Recording { dir, started, segments: None, actions: vec![], screens: vec![], warning: None };
         conclude_note(&app, process(&app, rec));
     });
     Ok(())
