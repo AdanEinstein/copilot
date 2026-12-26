@@ -1323,7 +1323,8 @@ fn purge_old_audio(sessions: &Path, days: u64, skip: Option<&Path>) {
 fn desktop_entry() {
     let Ok(exe) = std::env::current_exe() else { return };
     // Pacote (.deb, .rpm) e AppImage cuidam disso sozinhos; a pasta montada do AppImage nem existe depois.
-    if exe.starts_with("/usr") || std::env::var_os("APPIMAGE").is_some() {
+    // Com o pacote instalado, a entrada dele já liga a janela ao ícone: outra aqui duplicaria o "Copilot" no menu.
+    if exe.starts_with("/usr") || std::env::var_os("APPIMAGE").is_some() || Path::new("/usr/share/applications/Copilot.desktop").exists() {
         return;
     }
     let Some(share) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))) else { return };
