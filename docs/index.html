@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Copilot de reuniões: transcrição local e ata automática com IA</title>
-<meta name="description" content="Grave reuniões, transcreva no seu computador e gere a ata com IA: resumo, decisões e tarefas em Markdown para o Obsidian. Gratuito e de código aberto.">
+<title>Ata de reunião automática com transcrição local | Copilot</title>
+<meta name="description" content="Grave reuniões, transcreva no seu computador e gere a ata com IA: resumo, decisões e tarefas em Markdown. Grátis e de código aberto. Windows, macOS e Linux.">
 <meta name="robots" content="index, follow">
 <link rel="canonical" href="https://adaneinstein.github.io/copilot/">
 <meta name="color-scheme" content="light dark">
@@ -19,16 +19,16 @@
 <meta property="og:title" content="Copilot de reuniões: grave a reunião, a ata sai sozinha">
 <meta property="og:description" content="App de desktop que grava a reunião, transcreve no seu computador e extrai resumo, decisões, tarefas e prazos com o Claude. Tudo em Markdown, pronto para o Obsidian.">
 <meta property="og:url" content="https://adaneinstein.github.io/copilot/">
-<meta property="og:image" content="https://adaneinstein.github.io/copilot/logo/web/icon-512.png">
-<meta property="og:image:type" content="image/png">
-<meta property="og:image:width" content="512">
-<meta property="og:image:height" content="512">
-<meta property="og:image:alt" content="Símbolo do Copilot: duas barras claras sobre fundo escuro, uma delas com um ponto vermelho.">
-<meta name="twitter:card" content="summary">
+<meta property="og:image" content="https://adaneinstein.github.io/copilot/img/og.jpg">
+<meta property="og:image:type" content="image/jpeg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Janela do Copilot com a nota de uma reunião: lista de reuniões, resumo, decisões e tarefas com o horário de cada fala.">
+<meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Copilot de reuniões: grave a reunião, a ata sai sozinha">
 <meta name="twitter:description" content="Grava a reunião, transcreve no seu computador e extrai resumo, decisões, tarefas e prazos com o Claude. Em Markdown, pronto para o Obsidian.">
-<meta name="twitter:image" content="https://adaneinstein.github.io/copilot/logo/web/icon-512.png">
-<meta name="twitter:image:alt" content="Símbolo do Copilot: duas barras claras sobre fundo escuro, uma delas com um ponto vermelho.">
+<meta name="twitter:image" content="https://adaneinstein.github.io/copilot/img/og.jpg">
+<meta name="twitter:image:alt" content="Janela do Copilot com a nota de uma reunião: lista de reuniões, resumo, decisões e tarefas com o horário de cada fala.">
 
 <script type="application/ld+json">
 {
@@ -48,6 +48,15 @@
   "downloadUrl": "https://github.com/AdanEinstein/copilot/releases/latest",
   "sameAs": "https://github.com/AdanEinstein/copilot",
   "image": "https://adaneinstein.github.io/copilot/logo/web/icon-512.png",
+  "screenshot": "https://adaneinstein.github.io/copilot/img/app.jpg",
+  "license": "https://opensource.org/license/mit",
+  "featureList": [
+    "Gravação do microfone e do áudio do sistema",
+    "Transcrição local, sem enviar o áudio",
+    "Ata com resumo, decisões, tarefas e prazos",
+    "Notas em Markdown compatíveis com Obsidian",
+    "Busca e perguntas sobre as reuniões, com citação da origem"
+  ],
   "offers": {
     "@type": "Offer",
     "price": "0",
@@ -211,6 +220,11 @@ h3 { font-size: 1.25rem; font-weight: 650; line-height: 1.3; text-wrap: balance;
 .sub { margin-top: clamp(40px, 5vw, 56px); margin-bottom: 14px; }
 .sub:first-child { margin-top: 0; }
 
+/* Comandos de instalação: um clique seleciona o comando inteiro. */
+.comandos dd { max-width: none; min-width: 0; }
+.comandos pre { padding: 12px 14px; border: 1px solid var(--edge); border-radius: 6px; background: var(--sheet); font: 0.8125rem/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }
+.comandos pre code { padding: 0; background: none; font-size: inherit; }
+
 /* Fecho: a placa de novo, com os instaladores. */
 .fecho h2 { font-size: clamp(2rem, 4.6vw, 3.5rem); letter-spacing: -0.03em; line-height: 1.05; }
 .fecho-grade { display: grid; grid-template-columns: minmax(0, 6fr) minmax(0, 5fr); gap: 48px clamp(32px, 6vw, 96px); align-items: end; }
@@ -275,7 +289,8 @@ h3 { font-size: 1.25rem; font-weight: 650; line-height: 1.3; text-wrap: balance;
       <ul>
         <li class="longe"><a href="#como-funciona">Como funciona</a></li>
         <li class="longe"><a href="#nota">A nota</a></li>
-        <li><a href="#requisitos">Requisitos</a></li>
+        <li><a href="#instalar">Instalar</a></li>
+        <li class="longe"><a href="#requisitos">Requisitos</a></li>
         <li><a href="https://github.com/AdanEinstein/copilot">GitHub</a></li>
       </ul>
     </nav>
@@ -478,6 +493,39 @@ O deploy da API de pagamentos foi adiado de quarta para quinta, 24/12, porque o 
     </div>
   </section>
 
+  <section id="instalar" class="pautada" aria-labelledby="t-inst">
+    <div class="wrap duas">
+      <div>
+        <h2 id="t-inst">Instale com um comando no Windows, no macOS ou no Linux</h2>
+        <p class="intro">Cole no terminal. O comando baixa a versão mais recente direto do GitHub e instala. Um clique seleciona o comando inteiro.</p>
+      </div>
+      <div>
+        <dl class="pauta comandos">
+          <div>
+            <dt>Windows</dt>
+            <dd><pre><code>curl.exe -fLo "$env:TEMP\Copilot-setup.exe" https://github.com/AdanEinstein/copilot/releases/latest/download/Copilot-windows-x64-setup.exe; &amp; "$env:TEMP\Copilot-setup.exe"</code></pre></dd>
+            <dd>No PowerShell. Abre o instalador.</dd>
+          </div>
+          <div>
+            <dt>macOS</dt>
+            <dd><pre><code>curl -fLo /tmp/Copilot.dmg https://github.com/AdanEinstein/copilot/releases/latest/download/Copilot-macos-arm64.dmg &amp;&amp; hdiutil attach -nobrowse -quiet /tmp/Copilot.dmg &amp;&amp; cp -R /Volumes/Copilot/Copilot.app /Applications/ &amp;&amp; hdiutil detach -quiet /Volumes/Copilot</code></pre></dd>
+            <dd>No Terminal, em Apple Silicon. Copia o app para Aplicativos. Experimental.</dd>
+          </div>
+          <div>
+            <dt>Ubuntu e Debian</dt>
+            <dd><pre><code>curl -fLO https://github.com/AdanEinstein/copilot/releases/latest/download/Copilot-linux-amd64.deb &amp;&amp; sudo apt install ./Copilot-linux-amd64.deb</code></pre></dd>
+            <dd>Instala o pacote <code>.deb</code> com as dependências.</dd>
+          </div>
+          <div>
+            <dt>Outras distribuições</dt>
+            <dd><pre><code>curl -fLo ~/Copilot.AppImage https://github.com/AdanEinstein/copilot/releases/latest/download/Copilot-linux-amd64.AppImage &amp;&amp; chmod +x ~/Copilot.AppImage &amp;&amp; ~/Copilot.AppImage</code></pre></dd>
+            <dd>Baixa o <code>.AppImage</code> para a sua pasta pessoal e abre.</dd>
+          </div>
+        </dl>
+      </div>
+    </div>
+  </section>
+
   <section id="baixar" class="placa fecho" aria-labelledby="t-baixar">
     <div class="wrap fecho-grade">
       <div>
@@ -489,9 +537,10 @@ O deploy da API de pagamentos foi adiado de quarta para quinta, 24/12, porque o 
       </div>
       <div>
         <ul class="instaladores" aria-label="Instaladores por plataforma">
-          <li><a href="https://github.com/AdanEinstein/copilot/releases/latest"><strong>Windows</strong> <span class="arquivo">.exe</span> <span class="estado">Plataforma validada</span></a></li>
-          <li><a href="https://github.com/AdanEinstein/copilot/releases/latest"><strong>macOS, Apple Silicon</strong> <span class="arquivo">.dmg</span> <span class="estado">Experimental, ainda não validado</span></a></li>
-          <li><a href="https://github.com/AdanEinstein/copilot/releases/latest"><strong>Linux</strong> <span class="arquivo">.deb ou .AppImage</span> <span class="estado">Ambiente de desenvolvimento</span></a></li>
+          <li><a href="https://github.com/AdanEinstein/copilot/releases/latest/download/Copilot-windows-x64-setup.exe"><strong>Windows</strong> <span class="arquivo">.exe</span> <span class="estado">Plataforma validada</span></a></li>
+          <li><a href="https://github.com/AdanEinstein/copilot/releases/latest/download/Copilot-macos-arm64.dmg"><strong>macOS, Apple Silicon</strong> <span class="arquivo">.dmg</span> <span class="estado">Experimental, ainda não validado</span></a></li>
+          <li><a href="https://github.com/AdanEinstein/copilot/releases/latest/download/Copilot-linux-amd64.deb"><strong>Linux, Ubuntu e Debian</strong> <span class="arquivo">.deb</span> <span class="estado">Ambiente de desenvolvimento</span></a></li>
+          <li><a href="https://github.com/AdanEinstein/copilot/releases/latest/download/Copilot-linux-amd64.AppImage"><strong>Linux, outras distribuições</strong> <span class="arquivo">.AppImage</span> <span class="estado">Ambiente de desenvolvimento</span></a></li>
         </ul>
         <p class="codigo">Prefere compilar? <a href="https://github.com/AdanEinstein/copilot">O código está no GitHub</a>.</p>
       </div>

@@ -23,14 +23,17 @@ jobs:
       fail-fast: false # macOS ainda não foi validado: se ele falhar, o Windows publica do mesmo jeito
       matrix:
         include:
+          # `asset` não leva a versão: a página e o README apontam para releases/latest/download/<asset>.
           - os: windows-latest
             bundles: nsis
             exe: .exe
-            assets: target/release/bundle/nsis/*.exe
+            built: target/release/bundle/nsis/*.exe
+            asset: Copilot-windows-x64-setup.exe
           - os: macos-latest # Apple Silicon
             bundles: dmg
             exe: ""
-            assets: target/release/bundle/dmg/*.dmg
+            built: target/release/bundle/dmg/*.dmg
+            asset: Copilot-macos-arm64.dmg
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
@@ -68,4 +71,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
-        run: gh release upload "$TAG" ${{ matrix.assets }} --clobber
+        run: |
+          cp ${{ matrix.built }} "${{ matrix.asset }}"
+          gh release upload "$TAG" "${{ matrix.asset }}" --clobber

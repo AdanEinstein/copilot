@@ -1,4 +1,10 @@
-<p align="center"><img src="docs/logo/png/copilot-wordmark.png" alt="Copilot" width="260"></p>
+<!-- Uma versão da logo para cada tema do GitHub: a de tinta some no fundo escuro. -->
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo/copilot-wordmark-reversed.svg">
+    <img src="docs/logo/copilot-wordmark.svg" alt="Copilot" width="260">
+  </picture>
+</p>
 
 # Copilot de reuniões
 
@@ -26,6 +32,32 @@
 | macOS 14.6+ (Apple Silicon) | `.dmg` | experimental, ainda não validado em máquina real |
 
 Os arquivos ficam em [Releases](https://github.com/AdanEinstein/copilot/releases/latest). O app precisa do Claude Code instalado e logado (`claude`): o instalador não o embute. No macOS o app não é assinado pela Apple: na primeira vez, clique nele com o botão direito e escolha **Abrir**.
+
+Ou instale pelo terminal, sempre a versão mais recente.
+
+Windows (PowerShell):
+
+```powershell
+curl.exe -fLo "$env:TEMP\Copilot-setup.exe" https://github.com/AdanEinstein/copilot/releases/latest/download/Copilot-windows-x64-setup.exe; & "$env:TEMP\Copilot-setup.exe"
+```
+
+macOS (Apple Silicon, experimental):
+
+```bash
+curl -fLo /tmp/Copilot.dmg https://github.com/AdanEinstein/copilot/releases/latest/download/Copilot-macos-arm64.dmg && hdiutil attach -nobrowse -quiet /tmp/Copilot.dmg && cp -R /Volumes/Copilot/Copilot.app /Applications/ && hdiutil detach -quiet /Volumes/Copilot
+```
+
+Ubuntu e Debian:
+
+```bash
+curl -fLO https://github.com/AdanEinstein/copilot/releases/latest/download/Copilot-linux-amd64.deb && sudo apt install ./Copilot-linux-amd64.deb
+```
+
+Outras distribuições Linux:
+
+```bash
+curl -fLo ~/Copilot.AppImage https://github.com/AdanEinstein/copilot/releases/latest/download/Copilot-linux-amd64.AppImage && chmod +x ~/Copilot.AppImage && ~/Copilot.AppImage
+```
 
 ## Desenvolvimento
 

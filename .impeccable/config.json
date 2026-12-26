@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "cramped-padding",
+        "value": "*",
+        "files": [
+          "docs/index.html"
+        ],
+        "createdAt": "2026-12-26T14:38:36.287Z",
+        "reason": "Listas pautadas: a régua é border-top de linha com padding-block de 16 a 18px, e o recuo lateral vem do contêiner interno; conferido nas capturas em 360, 768 e 1440."
+      }
+    ]
+  }
+}

@@ -16,8 +16,11 @@ scripts/check.sh
 (cd sidecar && bun build --compile --minify src/main.ts --outfile "../src-tauri/binaries/copilot-agent-$(rustc --print host-tuple)")
 ui/node_modules/.bin/tauri build --config src-tauri/tauri.bundle.conf.json --bundles deb,appimage
 
+# Nomes sem a versão: a página e o README apontam para releases/latest/download/<nome>.
+out=target/release/bundle
+cp "$out"/deb/Copilot_"$version"_*.deb "$out"/Copilot-linux-amd64.deb
+cp "$out"/appimage/Copilot_"$version"_*.AppImage "$out"/Copilot-linux-amd64.AppImage
 gh release create "v$version" --target "$(git rev-parse HEAD)" --title "Copilot $version" --generate-notes \
-  target/release/bundle/deb/Copilot_"$version"_*.deb \
-  target/release/bundle/appimage/Copilot_"$version"_*.AppImage
+  "$out"/Copilot-linux-amd64.deb "$out"/Copilot-linux-amd64.AppImage
 gh workflow run release.yml -f tag="v$version"
 echo "Release v$version criada com o Linux. Windows e macOS estão sendo gerados: gh run watch"
