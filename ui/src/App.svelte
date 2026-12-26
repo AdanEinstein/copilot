@@ -10,7 +10,9 @@
   type Line = { id: number; secs: number; speaker: string; text: string };
   type Note = { title: string; date: string; start: string; duration_min: number; summary: string; items: Item[]; lines: Line[] };
   type Meta = { path: string; date: string; start: string; title: string };
-  type Config = { notes_dir: string; model_quality: string; model_live: string; stt_model: string; glossary: string[]; audio_retention_days: number; live_transcription: boolean; hotkey_record: string; hotkey_suggest: string; hotkey_explain: string; panel_hidden_from_share: boolean };
+  type Config = { notes_dir: string; model_quality: string; model_live: string; stt_model: string; glossary: string[]; audio_retention_days: number; live_transcription: boolean; hotkey_record: string; hotkey_suggest: string; hotkey_explain: string; panel_hidden_from_share: boolean; connectors: unknown[]; claude_connectors: boolean; trusted_tools: string[]; onboarded: boolean };
+  /// Pergunta do agente que só o usuário responde: confirmação ou campo seguro.
+  type Ask = { id: number; kind: "confirm" | "secret"; title: string; lines: string[]; allow_always?: boolean };
   type Message = { role: "user" | "assistant"; text: string; meta?: string };
 
   const SECTIONS = [
@@ -40,6 +42,8 @@
   let config = $state<Config | null>(null);
   let glossary = $state("");
   let error = $state("");
+  let asks = $state<Ask[]>([]);
+  let secret = $state("");
 
   const recording = $derived(status.state === "recording" || status.state === "paused");
   const working = $derived(status.state === "transcribing" || status.state === "extracting");
@@ -69,19 +73,29 @@
     if (block) document.getElementById(`s${block}`)?.scrollIntoView({ block: "center", behavior: "smooth" });
   }
 
-  async function send() {
-    const text = draft.trim();
+  const KINDS: Record<string, string> = { briefing: "Briefing de hoje", onboarding: "Configuração inicial" };
+
+  /// Envia a pergunta digitada ou um pedido pronto (`kind`: briefing, onboarding).
+  async function send(kind?: string) {
+    const text = kind ? KINDS[kind] : draft.trim();
     if (!text || busy) return;
-    draft = "";
+    if (!kind) draft = "";
     busy = true;
     chat.push({ role: "user", text }, { role: "assistant", text: "" });
-    const reply = await run<{ text: string; ttft_ms: number | null; duration_ms: number }>("chat_send", { text });
+    const reply = await run<{ text: string; ttft_ms: number | null; duration_ms: number }>("chat_send", { text, kind: kind ?? null });
     const last = chat[chat.length - 1];
     if (reply) {
       last.text = reply.text;
       last.meta = `primeiro token ${reply.ttft_ms ?? "?"} ms · total ${reply.duration_ms} ms`;
     } else last.text ||= "Não consegui responder agora.";
     busy = false;
+  }
+
+  /// Responde à pergunta do agente. O segredo vai direto ao núcleo; não entra no chat.
+  async function answer(value: boolean | string) {
+    const ask = asks.shift();
+    secret = "";
+    if (ask) await run("ask_reply", { id: ask.id, value });
   }
 
   async function saveConfig() {
@@ -103,6 +117,7 @@
         }
       }),
       listen<number[]>("levels", (e) => (levels = e.payload)),
+      listen<Ask>("ask", (e) => asks.some((a) => a.id === e.payload.id) || asks.push(e.payload)),
       // Citação clicada no painel flutuante.
       listen<{ path: string; block: number | null }>("open-note", (e) => open(e.payload.path, e.payload.block ?? undefined)),
       listen<{ text: string }>("chat-delta", (e) => {
@@ -111,6 +126,11 @@
       }),
     ];
     run<Status>("status").then((s) => s && (status = s));
+    run<Ask[]>("asks_pending").then((pending) => pending?.forEach((a) => asks.some((x) => x.id === a.id) || asks.push(a)));
+    // Primeiro uso: o copiloto conduz a configuração pelo chat.
+    run<Config>("config_get").then((c) => {
+      if (c && !c.onboarded) send("onboarding");
+    });
     refresh();
     const timer = setInterval(() => {
       if (status.state === "recording") elapsed += 1;
@@ -219,7 +239,7 @@
   </article>
 
   <aside>
-    <h2>Copiloto</h2>
+    <h2>Copiloto <button class="mini" disabled={busy} onclick={() => send("briefing")}>Briefing de hoje</button></h2>
     <div class="messages">
       {#each chat as m}
         <div class="msg {m.role}">
@@ -242,11 +262,35 @@
         send();
       }}
     >
-      <input bind:value={draft} placeholder="Pergunte sobre suas reuniões" aria-label="Pergunta ao copiloto" />
+      <input bind:value={draft} placeholder="Pergunte ou peça uma configuração" aria-label="Pergunta ao copiloto" />
       <button class="primary" disabled={busy || !draft.trim()}>Enviar</button>
     </form>
   </aside>
 </main>
+
+{#if asks.length}
+  {const ask = $derived(asks[0])}
+  <div class="overlay">
+    <form
+      class="settings"
+      onsubmit={(e) => {
+        e.preventDefault();
+        answer(ask.kind === "secret" ? secret : true);
+      }}
+    >
+      <h2>{ask.title}</h2>
+      {#each ask.lines as line}<p class="change">{line}</p>{/each}
+      {#if ask.kind === "secret"}
+        <label>Este valor não aparece na conversa nem é enviado ao modelo<input type="password" autocomplete="off" bind:value={secret} /></label>
+      {/if}
+      <p>
+        <button type="button" onclick={() => answer(false)}>Cancelar</button>
+        {#if ask.allow_always}<button type="button" onclick={() => answer("always")}>Sempre permitir esta ferramenta</button>{/if}
+        <button class="primary" disabled={ask.kind === "secret" && !secret}>{ask.kind === "secret" ? "Guardar" : "Confirmar"}</button>
+      </p>
+    </form>
+  </div>
+{/if}
 
 {#if config}
   <div class="overlay">

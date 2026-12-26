@@ -3,12 +3,14 @@
 //! Núcleo fino: orquestra as crates `audio`, `stt` e `store` e fala com o sidecar
 //! do agente. Toda a lógica de agente e os prompts vivem no sidecar.
 
+mod assist;
 mod screen;
 mod sidecar;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -27,9 +29,26 @@ use tauri_plugin_opener::OpenerExt;
 
 const WEEKDAYS: [&str; 7] = ["segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sábado", "domingo"];
 
+/// Servidor MCP ligado ao copiloto. Segredos aparecem só pelo nome com que foram
+/// guardados no cofre do sistema; o valor nunca fica neste arquivo.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Connector {
+    name: String,
+    /// "claude-code" (reaproveita o servidor já configurado no Claude Code), "stdio" ou "http".
+    kind: String,
+    command: String,
+    args: Vec<String>,
+    url: String,
+    /// Variável de ambiente → nome do segredo.
+    env: HashMap<String, String>,
+    /// Cabeçalho HTTP → nome do segredo.
+    headers: HashMap<String, String>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
-struct Config {
+pub(crate) struct Config {
     /// Pasta das notas (dentro do seu vault do Obsidian, se quiser).
     notes_dir: String,
     /// Extração pós-reunião e chat.
@@ -48,6 +67,13 @@ struct Config {
     hotkey_explain: String,
     /// Esconde o painel do compartilhamento de tela (funciona no Windows).
     panel_hidden_from_share: bool,
+    connectors: Vec<Connector>,
+    /// Usa também os conectores da conta Claude (Gmail, Agenda, Drive...).
+    claude_connectors: bool,
+    /// Ferramentas de conector que o usuário mandou parar de confirmar.
+    trusted_tools: Vec<String>,
+    /// A conversa guiada do primeiro uso já aconteceu.
+    onboarded: bool,
 }
 
 impl Default for Config {
@@ -65,6 +91,10 @@ impl Default for Config {
             hotkey_suggest: "Ctrl+Shift+F8".into(),
             hotkey_explain: "Ctrl+Shift+F9".into(),
             panel_hidden_from_share: true,
+            connectors: vec![],
+            claude_connectors: false,
+            trusted_tools: vec![],
+            onboarded: false,
         }
     }
 }
@@ -109,12 +139,18 @@ fn speaker(track: Track) -> &'static str {
     if track == Track::Mic { "Eu" } else { "Outros" }
 }
 
-struct State {
+/// Pergunta em aberto para o usuário: o que mostrar e por onde responder.
+type Ask = (Value, mpsc::Sender<Value>);
+
+pub(crate) struct State {
     data: PathBuf,
     config_file: PathBuf,
+    history_file: PathBuf,
     models: PathBuf,
     cfg: Mutex<Config>,
     store: Mutex<Store>,
+    asks: Mutex<HashMap<u64, Ask>>,
+    next_ask: AtomicU64,
     session: Mutex<Option<Session>>,
     status: Mutex<Status>,
     sidecar: Arc<Sidecar>,
@@ -544,12 +580,18 @@ fn live_followup(app: AppHandle, text: String) -> Cmd<Value> {
 // ---------- chat ----------
 
 #[tauri::command(async)]
-fn chat_send(app: AppHandle, text: String) -> Cmd<Value> {
+fn chat_send(app: AppHandle, text: String, kind: Option<String>) -> Cmd<Value> {
     let st = app.state::<State>();
     let model = st.cfg.lock().unwrap().model_quality.clone();
     let now = Local::now();
     let today = format!("{} ({})", now.format("%Y-%m-%d"), WEEKDAYS[now.weekday().num_days_from_monday() as usize]);
-    st.sidecar.call("chat.send", json!({ "thread": "main", "text": text, "model": model, "today": today })).map_err(self::text)
+    if kind.as_deref() == Some("onboarding") {
+        // Flag interna: a conversa guiada só é oferecida uma vez.
+        let mut cfg = st.cfg.lock().unwrap().clone();
+        cfg.onboarded = true;
+        apply_config(&app, cfg).map_err(self::text)?;
+    }
+    st.sidecar.call("chat.send", json!({ "thread": "main", "text": text, "kind": kind, "model": model, "today": today })).map_err(self::text)
 }
 
 #[tauri::command(async)]
@@ -578,7 +620,7 @@ fn on_sidecar(app: &AppHandle, method: &str, params: Value) -> Result<Value> {
             json!(st.store.lock().unwrap().read(params["path"].as_str().context("falta `path`")?, params["block"].as_str(), context)?)
         }
         "store.items" => json!(st.store.lock().unwrap().items(&serde_json::from_value(params)?)?),
-        other => bail!("método desconhecido: {other}"),
+        other => assist::handle(app, other, params)?,
     })
 }
 
@@ -594,26 +636,49 @@ fn config_get(app: AppHandle) -> Config {
     app.state::<State>().cfg.lock().unwrap().clone()
 }
 
-#[tauri::command(async)]
-fn config_set(app: AppHandle, config: Config) -> Cmd<()> {
+/// Valida, grava e passa a usar a configuração. Devolve avisos que não impedem o uso.
+pub(crate) fn apply_config(app: &AppHandle, config: Config) -> Result<Vec<String>> {
     let st = app.state::<State>();
     if config.notes_dir.trim().is_empty() {
-        return Err("a pasta das notas não pode ficar vazia".into());
+        bail!("a pasta das notas não pode ficar vazia");
     }
     // Abre a pasta nova antes de gravar: caminho inválido não vira configuração.
-    let store = Store::open(Path::new(&config.notes_dir), &st.data.join("index.sqlite")).map_err(text)?;
-    std::fs::write(&st.config_file, serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let store = Store::open(Path::new(&config.notes_dir), &st.data.join("index.sqlite"))?;
+    std::fs::write(&st.config_file, serde_json::to_string_pretty(&config)?)?;
     *st.store.lock().unwrap() = store;
     *st.cfg.lock().unwrap() = config.clone();
-    match register_hotkeys(&app, &config) {
+    // Conectores podem ter mudado: o agente recarrega na conversa em andamento.
+    if st.sidecar.running() {
+        let sidecar = st.sidecar.clone();
+        std::thread::spawn(move || {
+            let _ = sidecar.call("chat.refresh", json!({}));
+        });
+    }
+    Ok(register_hotkeys(app, &config))
+}
+
+#[tauri::command(async)]
+fn config_set(app: AppHandle, config: Config) -> Cmd<()> {
+    match apply_config(&app, config).map_err(text)? {
         problems if problems.is_empty() => Ok(()),
         problems => Err(format!("Ajustes salvos, mas: {}", problems.join("; "))),
     }
 }
 
+/// Perguntas do agente ainda sem resposta (confirmações e campos seguros).
+#[tauri::command(async)]
+fn asks_pending(app: AppHandle) -> Vec<Value> {
+    assist::pending(&app)
+}
+
+#[tauri::command(async)]
+fn ask_reply(app: AppHandle, id: u64, value: Value) {
+    assist::reply(&app, id, value);
+}
+
 // ---------- inicialização ----------
 
-fn show_window(app: &AppHandle) {
+pub(crate) fn show_window(app: &AppHandle) {
     match app.get_webview_window("main") {
         Some(w) => {
             let _ = w.show();
@@ -717,7 +782,9 @@ fn purge_old_audio(sessions: &Path, days: u64) {
 
 fn setup(app: &AppHandle) -> Result<()> {
     let data = app.path().app_data_dir()?;
-    let config_file = app.path().app_config_dir()?.join("config.json");
+    // COPILOT_CONFIG_FILE: só para testes, para não mexer na configuração de verdade.
+    let config_file = std::env::var("COPILOT_CONFIG_FILE").map(PathBuf::from).unwrap_or(app.path().app_config_dir()?.join("config.json"));
+    let history_file = config_file.with_extension("history.json");
     std::fs::create_dir_all(&data)?;
     std::fs::create_dir_all(config_file.parent().unwrap())?;
 
@@ -760,7 +827,10 @@ fn setup(app: &AppHandle) -> Result<()> {
     app.manage(State {
         data,
         config_file,
+        history_file,
         models,
+        asks: Mutex::default(),
+        next_ask: AtomicU64::new(1),
         cfg: Mutex::new(cfg),
         store: Mutex::new(store),
         session: Mutex::new(None),
@@ -776,6 +846,19 @@ fn setup(app: &AppHandle) -> Result<()> {
     for problem in register_hotkeys(app, &hotkeys) {
         eprintln!("{problem}");
     }
+
+    // Lembrete de prazos: ao abrir e depois a cada hora, no máximo um aviso por dia.
+    let reminders = app.clone();
+    std::thread::spawn(move || {
+        let mut notified = String::new();
+        loop {
+            let today = Local::now().format("%Y-%m-%d").to_string();
+            if today != notified && assist::remind(&reminders, &today).is_ok() {
+                notified = today;
+            }
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+    });
 
     // `--hidden`: inicia só na bandeja (para iniciar junto com o sistema).
     if !std::env::args().any(|a| a == "--hidden") {
@@ -798,6 +881,22 @@ fn selftest_ui(text: String) {
 /// Uso: COPILOT_SELFTEST=30 COPILOT_SELFTEST_ASK="o que foi dito?" copilot
 fn selftest(app: &AppHandle, secs: u64) {
     let run = || -> Result<()> {
+        // COPILOT_SELFTEST_CHAT="pergunta||pergunta": conversa com o agente sem gravar.
+        // Mensagens "kind:briefing" e "kind:onboarding" usam os pedidos prontos.
+        if let Ok(script) = std::env::var("COPILOT_SELFTEST_CHAT") {
+            for message in script.split("||") {
+                let kind = message.strip_prefix("kind:").map(str::to_owned);
+                let reply = chat_send(app.clone(), message.to_owned(), kind).map_err(|e| anyhow!(e))?;
+                println!("SELFTEST chat: {message}\n{}\n", reply["text"].as_str().unwrap_or(""));
+            }
+            let st = app.state::<State>();
+            println!("SELFTEST config: {}", serde_json::to_string(&*st.cfg.lock().unwrap())?);
+            println!("SELFTEST lembretes: {} item(ns) vencendo até hoje", assist::due_count(app, &Local::now().format("%Y-%m-%d").to_string())?);
+            // Ida e volta no cofre do sistema, apagando o segredo de teste no fim.
+            let stored = assist::handle(app, "secret.request", json!({ "name": "copilot-selftest", "label": "Segredo de teste" }))?;
+            println!("SELFTEST cofre: {stored} · apagado: {}", assist::forget_secret("copilot-selftest").is_ok());
+            return Ok(());
+        }
         // COPILOT_SELFTEST_REEXTRACT=<nota>: só refaz a extração de uma nota existente.
         if let Ok(path) = std::env::var("COPILOT_SELFTEST_REEXTRACT") {
             let renamed = note_reextract(app.clone(), path.clone()).map_err(|e| anyhow!(e))?;
@@ -871,7 +970,7 @@ fn selftest(app: &AppHandle, secs: u64) {
             std::thread::sleep(Duration::from_secs(2));
         }
         if let Ok(question) = std::env::var("COPILOT_SELFTEST_ASK") {
-            let reply = chat_send(app.clone(), question.clone()).map_err(|e| anyhow!(e))?;
+            let reply = chat_send(app.clone(), question.clone(), None).map_err(|e| anyhow!(e))?;
             println!("SELFTEST chat: {question}\n{}\n(primeiro token {} ms · total {} ms)", reply["text"].as_str().unwrap_or(""), reply["ttft_ms"], reply["duration_ms"]);
         }
         Ok(())
@@ -892,6 +991,7 @@ fn selftest(app: &AppHandle, secs: u64) {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| Ok(setup(app.handle())?))
         .invoke_handler(tauri::generate_handler![
             status,
@@ -912,6 +1012,8 @@ pub fn run() {
             live_explain,
             live_followup,
             focus_note,
+            asks_pending,
+            ask_reply,
             selftest_ui
         ])
         .build(tauri::generate_context!())

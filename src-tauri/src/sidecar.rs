@@ -101,13 +101,22 @@ impl Sidecar {
                         });
                     }
                     Some(method) => {
-                        let out = handler(method, msg["params"].clone());
-                        let Some(id) = msg.get("id").filter(|v| !v.is_null()) else { continue };
-                        let reply = match out {
-                            Ok(v) => json!({ "id": id, "result": v }),
-                            Err(e) => json!({ "id": id, "error": { "message": format!("{e:#}") } }),
+                        let params = msg["params"].clone();
+                        // Avisos (streaming) são tratados em ordem, aqui mesmo.
+                        let Some(id) = msg.get("id").filter(|v| !v.is_null()).cloned() else {
+                            let _ = handler(method, params);
+                            continue;
                         };
-                        let _ = writeln!(replies.lock().unwrap(), "{reply}");
+                        // Pedidos podem esperar o usuário (confirmação, campo de segredo):
+                        // cada um em sua thread, para não travar o resto do protocolo.
+                        let (handler, replies, method) = (handler.clone(), replies.clone(), method.to_owned());
+                        std::thread::spawn(move || {
+                            let reply = match handler(&method, params) {
+                                Ok(v) => json!({ "id": id, "result": v }),
+                                Err(e) => json!({ "id": id, "error": { "message": format!("{e:#}") } }),
+                            };
+                            let _ = writeln!(replies.lock().unwrap(), "{reply}");
+                        });
                     }
                 }
             }

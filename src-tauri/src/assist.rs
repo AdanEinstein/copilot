@@ -1,0 +1,252 @@
+//! O que o agente pede ao núcleo para configurar o app conversando.
+//!
+//! Regras desta fronteira:
+//! - toda mudança de configuração é mostrada ao usuário e só vale depois do "sim";
+//! - toda mudança fica no histórico e pode ser desfeita;
+//! - segredos vão do campo seguro direto para o keyring; o agente só vê o nome.
+
+use std::collections::HashMap;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use audio::{Bus, Capture, Track};
+use serde_json::{Map, Value, json};
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::{Config, State};
+
+const KEYRING_SERVICE: &str = "copilot-reunioes";
+const HISTORY_LIMIT: usize = 20;
+/// Tempo máximo esperando o usuário responder a uma confirmação.
+const ASK_TIMEOUT: Duration = Duration::from_secs(300);
+
+pub fn handle(app: &AppHandle, method: &str, params: Value) -> Result<Value> {
+    match method {
+        "config.get" => Ok(json!(*app.state::<State>().cfg.lock().unwrap())),
+        "config.propose" => propose(app, params["changes"].as_object().context("faltam as mudanças")?),
+        "config.undo" => undo(app),
+        "secret.request" => secret(app, params["name"].as_str().unwrap_or_default(), params["label"].as_str().unwrap_or_default()),
+        "confirm" => confirm_tool(app, params["tool"].as_str().unwrap_or_default(), params["detail"].as_str().unwrap_or_default()),
+        "capture.test" => capture_test(app, params["what"].as_str().unwrap_or_default()),
+        "connectors.list" => connectors(app),
+        other => bail!("método desconhecido: {other}"),
+    }
+}
+
+// ---------- perguntas ao usuário ----------
+
+/// Mostra uma pergunta na janela principal e espera a resposta.
+/// Confirmação devolve `true`/`false` (ou "always"); campo seguro devolve o texto ou `false`.
+fn ask(app: &AppHandle, mut payload: Value) -> Result<Value> {
+    // Só para o autoteste, que não tem quem clique. Não existe no build de release:
+    // lá nenhuma variável de ambiente dispensa a confirmação do usuário.
+    if cfg!(debug_assertions) && std::env::var("COPILOT_SELFTEST_AUTOCONFIRM").is_ok() {
+        return Ok(if payload["kind"] == "secret" { json!("segredo-de-teste") } else { json!(true) });
+    }
+    let st = app.state::<State>();
+    let id = st.next_ask.fetch_add(1, Relaxed);
+    payload["id"] = json!(id);
+    let (tx, rx) = mpsc::channel();
+    st.asks.lock().unwrap().insert(id, (payload.clone(), tx));
+    crate::show_window(app);
+    let _ = app.emit("ask", payload); // janela recém-criada busca as pendentes em `asks_pending`
+    let answer = rx.recv_timeout(ASK_TIMEOUT).unwrap_or(Value::Bool(false)); // sem resposta = não
+    st.asks.lock().unwrap().remove(&id);
+    Ok(answer)
+}
+
+pub fn pending(app: &AppHandle) -> Vec<Value> {
+    app.state::<State>().asks.lock().unwrap().values().map(|(payload, _)| payload.clone()).collect()
+}
+
+pub fn reply(app: &AppHandle, id: u64, value: Value) {
+    if let Some((_, tx)) = app.state::<State>().asks.lock().unwrap().get(&id) {
+        let _ = tx.send(value);
+    }
+}
+
+// ---------- configuração com confirmação e desfazer ----------
+
+fn show(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Linhas "campo: antes → depois" dos campos que diferem.
+fn diff(old: &Config, new: &Config) -> Vec<String> {
+    let (old, new) = (json!(old), json!(new));
+    let fields = old.as_object().into_iter().flatten();
+    fields.filter(|(k, v)| new[k.as_str()] != **v).map(|(k, v)| format!("{k}: {} → {}", show(v), show(&new[k.as_str()]))).collect()
+}
+
+fn history(st: &State) -> Vec<Config> {
+    std::fs::read_to_string(&st.history_file).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+/// Confirma com o usuário, guarda o estado anterior e aplica.
+fn change(app: &AppHandle, title: &str, new: Config, undoing: bool) -> Result<Value> {
+    let st = app.state::<State>();
+    let old = st.cfg.lock().unwrap().clone();
+    let lines = diff(&old, &new);
+    if lines.is_empty() {
+        return Ok(json!({ "applied": false, "message": "nada a mudar: a configuração já está assim" }));
+    }
+    if ask(app, json!({ "kind": "confirm", "title": title, "lines": lines }))? != true {
+        return Ok(json!({ "applied": false, "message": "o usuário não confirmou" }));
+    }
+    let mut past = history(&st);
+    if undoing {
+        past.pop();
+    } else {
+        past.push(old);
+        let excess = past.len().saturating_sub(HISTORY_LIMIT);
+        past.drain(..excess);
+    }
+    let problems = crate::apply_config(app, new)?;
+    std::fs::write(&st.history_file, serde_json::to_string(&past)?)?;
+    Ok(json!({ "applied": true, "changed": lines, "problems": problems, "can_undo": !past.is_empty() }))
+}
+
+fn propose(app: &AppHandle, changes: &Map<String, Value>) -> Result<Value> {
+    let st = app.state::<State>();
+    let mut next = json!(*st.cfg.lock().unwrap());
+    for (key, value) in changes {
+        if next.get(key).is_none() {
+            bail!("campo de configuração desconhecido: {key}");
+        }
+        next[key] = value.clone();
+    }
+    // Desserializar valida os tipos: valor malformado não chega a virar configuração.
+    let next: Config = serde_json::from_value(next).context("valor inválido para a configuração")?;
+    change(app, "O copiloto quer alterar a configuração", next, false)
+}
+
+fn undo(app: &AppHandle) -> Result<Value> {
+    let Some(previous) = history(&app.state::<State>()).pop() else {
+        return Ok(json!({ "applied": false, "message": "não há mudança para desfazer" }));
+    };
+    change(app, "Desfazer a última mudança de configuração", previous, true)
+}
+
+// ---------- segredos ----------
+
+fn secret_name(name: &str) -> Result<&str> {
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        bail!("nome de segredo inválido: use letras, números, - e _");
+    }
+    Ok(name)
+}
+
+/// Abre o campo seguro. O valor vai direto para o keyring e nunca volta ao agente.
+fn secret(app: &AppHandle, name: &str, label: &str) -> Result<Value> {
+    let name = secret_name(name)?;
+    let Value::String(value) = ask(app, json!({ "kind": "secret", "title": label, "lines": [format!("Será guardado no cofre do sistema como \"{name}\".")] }))? else {
+        return Ok(json!({ "stored": false, "message": "o usuário cancelou" }));
+    };
+    if value.is_empty() {
+        return Ok(json!({ "stored": false, "message": "valor vazio" }));
+    }
+    keyring::Entry::new(KEYRING_SERVICE, name)?.set_password(&value).context("gravando no cofre do sistema")?;
+    Ok(json!({ "stored": true, "name": name }))
+}
+
+fn read_secret(name: &str) -> Option<String> {
+    keyring::Entry::new(KEYRING_SERVICE, secret_name(name).ok()?).ok()?.get_password().ok()
+}
+
+pub fn forget_secret(name: &str) -> Result<()> {
+    Ok(keyring::Entry::new(KEYRING_SERVICE, secret_name(name)?)?.delete_credential()?)
+}
+
+/// Conectores com os segredos já resolvidos, para o sidecar montar os servidores MCP.
+/// Isto vai para o processo do sidecar, não para o modelo.
+fn connectors(app: &AppHandle) -> Result<Value> {
+    let cfg = app.state::<State>().cfg.lock().unwrap().clone();
+    let resolved: Vec<Value> = cfg
+        .connectors
+        .iter()
+        .map(|c| {
+            let mut missing = Vec::new();
+            let mut fill = |refs: &HashMap<String, String>| -> HashMap<String, String> {
+                refs.iter()
+                    .filter_map(|(key, name)| read_secret(name).map(|v| (key.clone(), v)).or_else(|| {
+                        missing.push(name.clone());
+                        None
+                    }))
+                    .collect()
+            };
+            let (env, headers) = (fill(&c.env), fill(&c.headers));
+            json!({ "name": c.name, "kind": c.kind, "command": c.command, "args": c.args, "url": c.url, "env": env, "headers": headers, "missing_secrets": missing })
+        })
+        .collect();
+    Ok(json!({ "connectors": resolved, "claude_connectors": cfg.claude_connectors }))
+}
+
+// ---------- confirmação de ferramenta externa ----------
+
+/// Pergunta antes de o agente usar uma ferramenta de conector que pode escrever fora do app.
+fn confirm_tool(app: &AppHandle, tool: &str, detail: &str) -> Result<Value> {
+    let st = app.state::<State>();
+    if st.cfg.lock().unwrap().trusted_tools.iter().any(|t| t == tool) {
+        return Ok(json!({ "allowed": true }));
+    }
+    let answer = ask(app, json!({ "kind": "confirm", "title": format!("O copiloto quer usar {tool}"), "lines": [detail], "allow_always": true }))?;
+    if answer == "always" {
+        let mut cfg = st.cfg.lock().unwrap().clone();
+        cfg.trusted_tools.push(tool.to_owned());
+        crate::apply_config(app, cfg)?;
+    }
+    Ok(json!({ "allowed": answer == true || answer == "always" }))
+}
+
+// ---------- teste de captura (primeiro uso) ----------
+
+fn capture_test(app: &AppHandle, what: &str) -> Result<Value> {
+    if what == "screen" {
+        let shot = app.state::<State>().data.join("teste-de-captura.png");
+        let _ = std::fs::remove_file(&shot);
+        crate::screen::capture_region(&shot)?;
+        let bytes = std::fs::metadata(&shot)?.len();
+        std::fs::remove_file(&shot)?;
+        return Ok(json!({ "ok": bytes > 0, "bytes": bytes }));
+    }
+    if app.state::<State>().session.lock().unwrap().is_some() {
+        bail!("há uma gravação em andamento; o teste de áudio fica para depois");
+    }
+    // Três segundos das duas trilhas, sem gravar em disco: só os níveis.
+    let bus = std::sync::Arc::new(Bus::default());
+    let rx = bus.subscribe();
+    let capture = Capture::start(bus)?;
+    let devices = capture.devices.clone();
+    let (mut peak, until) = ([0f32; 2], Instant::now() + Duration::from_secs(3));
+    while let Ok(chunk) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        let level = chunk.samples.iter().fold(0f32, |m, s| m.max(s.abs()));
+        peak[chunk.track as usize] = peak[chunk.track as usize].max(level);
+    }
+    capture.stop();
+    let report = |track: Track| json!({ "device": devices[track as usize], "peak": peak[track as usize], "heard_something": peak[track as usize] > 0.01 });
+    Ok(json!({ "microphone": report(Track::Mic), "system_audio": report(Track::System), "seconds": 3 }))
+}
+
+// ---------- lembretes de prazo ----------
+
+/// Quantas tarefas e pendências abertas vencem até hoje (inclui atrasadas).
+pub fn due_count(app: &AppHandle, today: &str) -> Result<usize> {
+    let filter = serde_json::from_value(json!({ "due_to": today }))?;
+    let rows = app.state::<State>().store.lock().unwrap().items(&filter)?;
+    Ok(rows.iter().filter(|r| r.item.due.is_some()).count())
+}
+
+pub fn remind(app: &AppHandle, today: &str) -> Result<()> {
+    use tauri_plugin_notification::NotificationExt;
+    let count = due_count(app, today)?;
+    if count == 0 {
+        return Ok(());
+    }
+    let body = if count == 1 { "1 item vence hoje ou está atrasado.".to_owned() } else { format!("{count} itens vencem hoje ou estão atrasados.") };
+    app.notification().builder().title("Copilot — prazos").body(body).show().map_err(|e| anyhow!("notificação: {e}"))
+}

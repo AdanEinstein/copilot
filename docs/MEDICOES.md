@@ -236,3 +236,45 @@ Modelo: Haiku 5.5, esforço baixo. O tempo é medido a partir do pedido, que é 
 | Recorte de tela no Linux | Escrito via portal; exige clicar no seletor do sistema, o que não consigo fazer daqui. O caminho da imagem até a explicação foi testado com um PNG pronto |
 | Painel real | Conferido no navegador com dados de exemplo; a janela nativa não |
 | Voz humana em reunião real | Não. Só voz sintética e leitura de literatura |
+
+---
+
+# Fase 3 — configuração pelo agente, conectores, briefing (2026-12-25)
+
+Medido no Linux. A confirmação do usuário foi respondida automaticamente nos testes do app (chave que só existe no build de debug); os diálogos foram conferidos no navegador com dados de exemplo.
+
+## O que foi provado
+
+| Pedido | Resultado |
+|---|---|
+| "Troca o modelo das ações ao vivo para o Sonnet 5.6 e adiciona Kubernetes ao glossário" | Agente leu a configuração, propôs, o núcleo aplicou após a confirmação e gravou o histórico |
+| "Desfaz essa mudança" | Configuração voltou ao estado anterior |
+| "Conecta meu Azure DevOps" | Achou o servidor `ado` do seu Claude Code, propôs o conector e, na mesma conversa, relatou: conectado, 44 ferramentas. Nenhuma ferramenta dele foi chamada |
+| Token colado no chat | Não foi repassado ao núcleo nem usado; o agente abriu o campo seguro |
+| Segredo no cofre do sistema | Ida e volta no GNOME Keyring, com o segredo de teste apagado no fim |
+| Escrita em sistema externo (conector de teste) | Leitura passou direto; `create_ticket` pediu confirmação; com a recusa, nada foi criado e o agente não insistiu |
+| Briefing de hoje | "Vence hoje: atualizar o runbook" e "Marina: credenciais, 2 dias de atraso", cada um com a origem; agenda relatada como não conectada |
+| Primeiro uso | O agente explica o app e espera o usuário antes de testar o áudio |
+| Lembretes | Contagem correta (2 itens vencendo até hoje); aviso no máximo uma vez por dia |
+
+Um teste meu pedia "um modelo mais rápido, pode ser o Sonnet"; o agente manteve o Haiku, que já é o mais rápido. Reescrevi o pedido.
+
+## Como a confirmação de escrita externa decide
+
+Ferramenta de conector cujo nome indica só leitura (`get`, `list`, `search`, `read`…) e não contém verbo de escrita passa direto. Todo o resto pede confirmação, e na dúvida pergunta. É uma regra por nome, não pelo que a ferramenta faz de verdade: um servidor MCP que escreva dentro de uma ferramenta chamada `list_x` passaria. "Sempre permitir esta ferramenta" grava a escolha em `trusted_tools`.
+
+## Defeito corrigido
+
+Depois da primeira mudança de configuração o agente anunciava a ação seguinte e não a executava. Ao recarregar os conectores eu substituía a lista inteira de servidores, derrubando as ferramentas do próprio app. A recarga agora envia a lista completa.
+
+## Não verificado
+
+| Item | Estado |
+|---|---|
+| Conectores da conta Claude (`claude_connectors`: Gmail, Agenda, Drive) | Escrito; **nunca ligado em teste** |
+| Conector HTTP com token no cabeçalho | Escrito; só o caminho stdio foi testado |
+| Usar de verdade as ferramentas do Azure DevOps (criar work item de uma tarefa) | Não. Só a conexão foi testada, para não escrever no seu ADO |
+| Notificação do sistema para lembretes | A contagem foi conferida; não vi o aviso na tela |
+| Diálogos de confirmação e de segredo na janela nativa | Conferidos no navegador com dados de exemplo |
+| Teste de áudio e de recorte de tela dentro do primeiro uso | Só o primeiro turno da conversa guiada |
+| Cofre no Windows (Credential Manager) e no macOS (Keychain) | Não |

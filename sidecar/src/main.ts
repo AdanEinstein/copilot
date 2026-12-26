@@ -5,8 +5,8 @@
 //   notificações:    chat.delta
 //
 // stdout é só protocolo; diagnóstico vai para stderr. EOF no stdin encerra o processo.
-import { createSdkMcpServer, query, tool, type Options, type Query, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
-import { existsSync } from "node:fs";
+import { createSdkMcpServer, query, tool, type CanUseTool, type McpServerConfig, type Options, type Query, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -203,13 +203,39 @@ const memory = createSdkMcpServer({
   ],
 });
 
-const chatSystem = (today: string) => `Você é o copiloto de trabalho do usuário. Responde perguntas sobre as reuniões dele consultando as notas pelas ferramentas da memória. Hoje é ${today}.
+const chatSystem = (today: string) => `Você é o copiloto de trabalho do usuário, dentro de um app desktop que grava e transcreve as reuniões dele. Hoje é ${today}. Responda em português do Brasil, direto e curto: o usuário lê isso no meio do trabalho.
 
-- Consulte as ferramentas antes de responder; você não sabe nada das reuniões além do que elas devolvem.
+MEMÓRIA DAS REUNIÕES
+- Consulte as ferramentas da memória antes de responder; você não sabe nada das reuniões além do que elas devolvem.
 - Para prazos e entregas ("o que vence esta semana", "o que prometi a fulano"), use list_items com as datas calculadas a partir de hoje. Para o resto, search_notes, e read_note quando precisar do contexto de uma fala.
 - Cada afirmação leva a citação da origem, copiando exatamente o campo \`cite\` devolvido pela ferramenta, por exemplo [[Reuniões/2026-12-25 1430 Título#^s31]]. Não invente nem altere citações.
 - Se as notas não trazem a resposta, diga "Não encontrei isso nas notas." e, se ajudar, o que foi encontrado de mais próximo. Não complete com suposição.
-- Responda em português do Brasil, direto e curto: o usuário lê isso no meio do trabalho.`;
+
+CONFIGURAÇÃO DO APP
+O usuário configura o app conversando com você; ele não edita arquivos.
+- Leia com get_config antes de propor. Mude com propose_config_change: o app mostra ao usuário o que muda e pede a confirmação dele, então não peça confirmação por escrito antes, só diga em uma frase o que vai propor. Depois conte o resultado, inclusive os avisos devolvidos.
+- Qualquer mudança pode ser desfeita com undo_config_change.
+- Modelos: claude-haiku-5-5 é o mais rápido e barato; claude-sonnet-5-6 equilibra velocidade e qualidade; claude-opus-5-6 é o padrão para qualidade; claude-fable-5-2 é o mais capaz e o mais caro. model_live vale para as ações durante a reunião (latência); model_quality, para a nota e este chat.
+- Atalhos: nunca proponha Ctrl+Enter (envia mensagem no Teams e no Slack) nem Ctrl+Alt+letra (é AltGr no teclado brasileiro). Prefira Ctrl+Shift com tecla de função.
+- Segredos (tokens, chaves, senhas) nunca passam por esta conversa. Se o usuário colar um aqui, avise que ele deve ser trocado e não o use. Para receber um segredo, chame request_secret: o app abre um campo seguro e guarda o valor no cofre do sistema; você só usa o nome.
+
+CONECTORES (servidores MCP)
+- Para ligar um sistema (Azure DevOps, Gmail, agenda, Slack...), veja primeiro list_claude_code_connectors: se o servidor já existe no Claude Code desta máquina, proponha um conector com kind "claude-code" e o mesmo name. Para Gmail, Agenda e Drive da conta Claude, proponha claude_connectors: true.
+- Se não existir, peça ao usuário o comando ou a URL do servidor MCP que ele quer usar; não invente pacotes nem endereços. Proponha o conector (kind "stdio" com command e args, ou "http" com url) acrescentando-o à lista connectors atual. Tokens entram por request_secret e são referenciados pelo nome em env ou headers.
+- Depois de qualquer mudança em conectores, chame connector_status e diga ao usuário o resultado de cada um: conectado e quantas ferramentas, ou o erro.
+- Ferramentas de conector que alteram algo fora do app (criar item, enviar mensagem, editar arquivo) passam por uma confirmação do usuário feita pelo app. Antes de chamar uma, diga em uma frase o que vai fazer. Se ele recusar, não insista nem tente outro caminho.
+
+PRIMEIRO USO
+Quando a mensagem pedir a configuração inicial, conduza nesta ordem, um passo por vez, esperando o usuário quando o passo depender dele:
+1. Diga em duas frases o que o app faz e que a gravação só começa quando ele mandar.
+2. Teste o áudio com test_capture "audio": peça para ele falar e tocar algum som durante 3 segundos. Diga o que foi ouvido em cada trilha; se uma ficou muda, diga o que conferir.
+3. Pergunte onde salvar as notas (pode ser uma pasta dentro do vault do Obsidian) e proponha notes_dir.
+4. Ofereça testar o recorte de tela com test_capture "screen".
+5. Ofereça os conectores e um glossário de nomes e siglas que a transcrição costuma errar.
+Termine dizendo como gravar a primeira reunião.`;
+
+const BRIEFING = "Faça o briefing de hoje, em tópicos curtos: (1) o que vence hoje; (2) o que está atrasado; (3) pendências de terceiros vencidas ou para hoje; (4) reuniões de hoje, se houver um conector de agenda ligado (se não houver, diga em uma linha que a agenda não está conectada). Use list_items com as datas de hoje. Cite a origem de cada item. Se não há nada, diga isso em uma linha.";
+const ONBOARDING = "Este é o primeiro uso do app. Conduza a configuração inicial.";
 
 type Content = Extract<SDKUserMessage["message"]["content"], unknown[]>;
 
@@ -275,22 +301,106 @@ class Session {
   }
 }
 
+// ---------- configuração pelo agente e conectores ----------
+
+/// Servidores MCP já configurados no Claude Code desta máquina.
+function claudeCodeServers(): Record<string, McpServerConfig> {
+  try {
+    return JSON.parse(readFileSync(join(homedir(), ".claude.json"), "utf8")).mcpServers ?? {};
+  } catch {
+    return {};
+  }
+}
+
+/// Conectores da configuração, prontos para o SDK. Os segredos chegam resolvidos
+/// do núcleo e ficam só neste processo: não entram no prompt.
+async function externalServers() {
+  const cfg = await callRust("connectors.list", {});
+  const installed = claudeCodeServers();
+  const servers: Record<string, McpServerConfig> = {};
+  const problems: string[] = [];
+  for (const c of cfg.connectors as Json[]) {
+    if (c.missing_secrets?.length) problems.push(`${c.name}: falta o segredo ${c.missing_secrets.join(", ")}`);
+    if (c.kind === "claude-code") {
+      if (installed[c.name]) servers[c.name] = installed[c.name]!;
+      else problems.push(`${c.name}: não existe no Claude Code desta máquina`);
+    } else if (c.kind === "http") servers[c.name] = { type: "http", url: c.url, headers: c.headers };
+    else if (c.kind === "stdio") servers[c.name] = { type: "stdio", command: c.command, args: c.args, env: { ...cleanEnv(), ...c.env } };
+    else problems.push(`${c.name}: tipo de conector desconhecido (${c.kind})`);
+  }
+  return { servers, problems, claude: Boolean(cfg.claude_connectors) };
+}
+
+const appTools = createSdkMcpServer({
+  name: "app",
+  tools: [
+    tool("get_config", "Lê a configuração atual do app. Não contém segredos, só os nomes com que foram guardados.", {}, async () => asText(await callRust("config.get", {}))),
+    tool(
+      "propose_config_change",
+      "Propõe mudanças na configuração. O app mostra ao usuário o antes e o depois e só aplica se ele confirmar. Devolve se foi aplicado e os avisos.",
+      { changes: z.record(z.string(), z.any()).describe("campos a alterar com os novos valores, usando os nomes de get_config; listas (glossary, connectors) vão completas") },
+      async (a) => asText(await callRust("config.propose", { changes: a.changes })),
+    ),
+    tool("undo_config_change", "Desfaz a última mudança de configuração. O app mostra o que volta e pede a confirmação do usuário.", {}, async () => asText(await callRust("config.undo", {}))),
+    tool(
+      "request_secret",
+      "Abre um campo seguro para o usuário digitar um segredo (token, chave de API). O valor vai direto para o cofre do sistema e não volta para você. Use depois o `name` em env ou headers de um conector.",
+      { name: z.string().describe("identificador curto, ex.: ado-token"), label: z.string().describe("o que pedir ao usuário, ex.: Token de acesso do Azure DevOps") },
+      async (a) => asText(await callRust("secret.request", a)),
+    ),
+    tool(
+      "test_capture",
+      "Testa a captura. 'audio' ouve 3 segundos e devolve o nível do microfone e do áudio do sistema; 'screen' abre o seletor de área da tela.",
+      { what: z.enum(["audio", "screen"]) },
+      async (a) => asText(await callRust("capture.test", a)),
+    ),
+    tool(
+      "list_claude_code_connectors",
+      "Lista os servidores MCP já configurados no Claude Code desta máquina (nome e tipo), que podem virar conectores com kind 'claude-code'.",
+      {},
+      async () => asText(Object.entries(claudeCodeServers()).map(([name, c]) => ({ name, type: (c as Json).type ?? "stdio" }))),
+    ),
+    tool("connector_status", "Estado de cada conector nesta conversa: conectado, falhou ou precisa de autenticação, com o erro e a quantidade de ferramentas. Use para testar uma conexão recém-configurada.", {}, async () => {
+      const { problems } = await externalServers();
+      const status = (await chats.get("main")?.q.mcpServerStatus()) ?? [];
+      const external = status.filter((s) => s.name !== "memoria" && s.name !== "app").map((s) => ({ name: s.name, status: s.status, error: s.error, tools: (s as Json).tools?.length }));
+      return asText({ connectors: external, problems });
+    }),
+  ],
+});
+const APP_TOOLS = ["get_config", "propose_config_change", "undo_config_change", "request_secret", "test_capture", "list_claude_code_connectors", "connector_status"].map((t) => `mcp__app__${t}`);
+
+/// Ferramentas de conector cujo nome indica só leitura passam direto; o resto pede
+/// a confirmação do usuário pelo app. Na dúvida, pergunta.
+const READS = /(^|_)(get|list|search|read|query|describe|fetch|find|show|status|view)(_|$)/i;
+const WRITES = /(write|create|update|delete|remove|send|add|post|put|set|reply|forward|trash|share|upload|comment|label|kill|run|compile|merge|approve|draft)/i;
+const confirmExternal: CanUseTool = async (toolName, input) => {
+  const name = toolName.split("__").slice(2).join("__");
+  if (toolName.startsWith("mcp__") && READS.test(name) && !WRITES.test(name)) return { behavior: "allow", updatedInput: input };
+  const { allowed } = await callRust("confirm", { tool: toolName, detail: JSON.stringify(input, null, 1).slice(0, 1500) });
+  return allowed ? { behavior: "allow", updatedInput: input } : { behavior: "deny", message: "O usuário não autorizou esta ação." };
+};
+
 const chats = new Map<string, Session>();
-const openChat = (thread: string, model: string | undefined, today: string) =>
-  new Session(
+async function openChat(thread: string, model: string | undefined, today: string) {
+  const { servers, claude } = await externalServers();
+  return new Session(
     (text) => notify("chat.delta", { thread, text }),
     (input) =>
       query({
         prompt: input,
         options: {
           ...base(model),
+          strictMcpConfig: !claude, // conectores da conta Claude só entram se o usuário ligou
           systemPrompt: chatSystem(today),
-          mcpServers: { memoria: memory },
-          allowedTools: ["mcp__memoria__search_notes", "mcp__memoria__read_note", "mcp__memoria__list_items"], // só leitura
+          mcpServers: { memoria: memory, app: appTools, ...servers },
+          allowedTools: ["mcp__memoria__search_notes", "mcp__memoria__read_note", "mcp__memoria__list_items", ...APP_TOOLS], // leitura, ou confirmadas pelo próprio app
+          canUseTool: confirmExternal,
           includePartialMessages: true,
         },
       }),
   );
+}
 
 // ---------- ações ao vivo (durante a reunião) ----------
 
@@ -362,11 +472,18 @@ const handlers: Record<string, (p: Json) => Promise<any> | any> = {
     return { protocol: PROTOCOL };
   },
   extract,
-  "chat.send": (p) => {
-    if (typeof p.thread !== "string" || typeof p.text !== "string" || !p.text.trim()) throw new Error("chat.send exige thread e text");
+  "chat.send": async (p) => {
+    const text = p.kind === "briefing" ? BRIEFING : p.kind === "onboarding" ? ONBOARDING : p.text;
+    if (typeof p.thread !== "string" || typeof text !== "string" || !text.trim()) throw new Error("chat.send exige thread e text");
     let chat = chats.get(p.thread);
-    if (!chat) chats.set(p.thread, (chat = openChat(p.thread, p.model, p.today ?? new Date().toISOString().slice(0, 10))));
-    return chat.send(p.text);
+    if (!chat) chats.set(p.thread, (chat = await openChat(p.thread, p.model, p.today ?? new Date().toISOString().slice(0, 10))));
+    return chat.send(text);
+  },
+  /// A configuração mudou: troca os conectores na conversa aberta, sem perder o histórico.
+  "chat.refresh": async () => {
+    const { servers } = await externalServers();
+    // A lista substitui a anterior por inteiro: as ferramentas do próprio app vão junto.
+    for (const chat of chats.values()) await chat.q.setMcpServers({ memoria: memory, app: appTools, ...servers });
   },
   "live.warm": (p) => wake(p.model),
   "live.suggest": (p) => liveSession(p.model).send(suggest(p)),
