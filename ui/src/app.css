@@ -284,11 +284,6 @@ header {
   color: var(--muted);
 }
 
-.working progress {
-  width: 72px;
-  height: 6px;
-}
-
 .error {
   color: var(--accent-text);
 }

@@ -11,6 +11,7 @@
 | `copilot-symbol.svg` | Símbolo, a partir de 48 px |
 | `copilot-symbol-small.svg` | Símbolo até 32 px (barras mais grossas, na grade de 16) |
 | `*-reversed.svg` | Fundo escuro: traço mais fino e vermelho mais claro |
+| `copilot-animado.svg` | Abertura animada (site e splash do app) |
 | `copilot-app-icon.svg` | Ícone do app e favicon |
 | `copilot-tray-rec.svg` | Ícone da bandeja enquanto grava |
 | `variantes/` | Uma cor: preto e branco (SVG e PNG) |
@@ -68,11 +69,22 @@ ui/node_modules/.bin/tauri icon docs/logo/copilot-app-icon.svg -o /tmp/icones
 
 Copie de `/tmp/icones` só os arquivos que já existem em `src-tauri/icons` (o comando também gera pastas de Android e iOS, que o projeto não usa).
 
-## 7. Não faça
+## 7. Movimento
+
+| Onde | O que acontece | Arquivo |
+|---|---|---|
+| Abertura (splash do app, cabeçalho do site) | As barras do "il" sobem, o pingo acende e pisca, o resto do nome aparece. 1,15 s, uma vez | `copilot-animado.svg` |
+| Ação pendente no app | As barras trocam de altura e o pingo pula de uma para a outra, em ciclo de 1,6 s | `ui/src/Busy.svelte` |
+
+- O pingo só **pulsa** quando o app está gravando. O indicador de ação pendente não pulsa.
+- Com "reduzir movimento" ligado no sistema, a abertura não aparece no app e as logos ficam paradas.
+- `copilot-animado.svg` em `<img>` sai com tinta de papel, para placa escura. Em linha no HTML, a variável `--cpl-ink` troca a tinta.
+
+## 8. Não faça
 
 Não estique · não troque as cores · não gire · não ponha sombra, contorno ou degradê · não separe o ponto das barras · não use o colorido sobre fundo de foto sem uma placa Tinta ou Papel atrás.
 
-## 8. Pendências
+## 9. Pendências
 
 - "Copilot" é nome muito usado por outras empresas. Antes de distribuir, faça uma busca de marca profissional.
 - O ícone da bandeja ainda não foi visto no Windows (tema claro e escuro).

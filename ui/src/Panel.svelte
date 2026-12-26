@@ -3,6 +3,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { onMount } from "svelte";
+  import Busy from "./Busy.svelte";
   import { parts } from "./text";
 
   type Spoken = { speaker: string; text: string };
@@ -92,12 +93,12 @@
   <div class="answer">
     <!-- Só a resposta é anunciada, e só quando termina: as falas da reunião ficam fora da região viva. -->
     <div aria-live="polite" aria-busy={busy}>
-      {#if waiting}<p><em>{waiting}</em></p>{/if}
+      {#if waiting}<p><em><Busy /> {waiting}</em></p>{/if}
       {#if kind}<p class="asked">{kind}{asked ? `: ${asked}` : ""}</p>{/if}
       {#if answer}
         {#each parts(answer) as p}{#if p.cite}{const c = $derived(p.cite)}<button class="cite" aria-label="Abrir a origem em {source(c.path)}" title={source(c.path)} onclick={() => run("focus_note", { path: c.path, block: c.block })}>origem</button>{:else if p.bold}<strong>{p.bold}</strong>{:else}{p.text}{/if}{/each}
       {:else if busy && !waiting}
-        <em>pensando…</em>
+        <em><Busy /> pensando…</em>
       {/if}
       {#if error}<p class="error" role="alert">{error}</p>{/if}
     </div>

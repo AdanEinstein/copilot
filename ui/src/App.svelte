@@ -3,6 +3,8 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { onMount, tick } from "svelte";
+  import Busy from "./Busy.svelte";
+  import Splash from "./Splash.svelte";
   import { parts } from "./text";
 
   type Status = { state: string; message: string | null; note: string | null; elapsed_secs?: number };
@@ -396,6 +398,8 @@
   </span>
 {/snippet}
 
+<Splash />
+
 <header class={{ deciding: armed === "discard" }}>
   {#if recording}
     {const paused = $derived(status.state === "paused")}
@@ -418,7 +422,7 @@
   {:else}
     <button class="record primary" disabled={working || starting} title={hotkey && `Atalho: ${hotkey}`} {@attach returns("idle")} onclick={record}><span class="dot" aria-hidden="true"></span>{starting ? "Iniciando…" : "Gravar reunião"}</button>
     {#if working}
-      <span class="working" tabindex="-1" {@attach returns("idle")}><progress aria-hidden="true"></progress>{LABEL[status.state]}</span>
+      <span class="working" tabindex="-1" {@attach returns("idle")}><Busy />{LABEL[status.state]}</span>
     {:else}
       <span class={["state", { error: status.state === "error" }]}>{LABEL[status.state] ?? status.state}</span>
     {/if}
@@ -588,7 +592,7 @@
     <!-- Ocupada enquanto a resposta chega: o leitor de tela anuncia o texto pronto, não cada pedaço. -->
     <div class="messages" bind:this={messages} aria-live="polite" aria-busy={busy}>
       {#each chat as m}
-        <div class="msg {m.role}"><span class="sr-only">{m.role === "user" ? "Você:" : "Copiloto:"}</span>{@render rich(m.text)}{#if !m.text && busy}<em>consultando as notas…</em>{/if}{#if m.meta}<small>{m.meta}</small>{/if}</div>
+        <div class="msg {m.role}"><span class="sr-only">{m.role === "user" ? "Você:" : "Copiloto:"}</span>{@render rich(m.text)}{#if !m.text && busy}<em><Busy /> consultando as notas…</em>{/if}{#if m.meta}<small>{m.meta}</small>{/if}</div>
       {:else}
         <p class="empty">Pergunte sobre as suas reuniões. Por exemplo:</p>
         <div class="suggest">

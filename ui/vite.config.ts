@@ -5,6 +5,7 @@ import { defineConfig } from 'vite'
 export default defineConfig({
   plugins: [svelte()],
   // Porta fixa: é a `devUrl` do tauri.conf.json.
-  server: { port: 1420, strictPort: true },
+  // `fs.allow`: a abertura importa a logo animada de `docs/logo`, fora de `ui`.
+  server: { port: 1420, strictPort: true, fs: { allow: ['..'] } },
   clearScreen: false,
 })
