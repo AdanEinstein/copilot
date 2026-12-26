@@ -1,6 +1,6 @@
 // Testes das regras puras (sem login do Claude). Uso: bun test rules.test.ts
 import { expect, test } from "bun:test";
-import { connectorNameProblem, isReadOnlyTool, olderThan } from "./src/rules";
+import { confirmDetail, connectorNameProblem, isReadOnlyTool, olderThan } from "./src/rules";
 
 test.each(["mcp__tickets__list_tickets", "mcp__ado__core_list_projects", "mcp__ado__repo_search_commits", "mcp__x__get_item", "mcp__x__describe_table"])("leitura passa direto: %s", (name) => {
   expect(isReadOnlyTool(name)).toBe(true);
@@ -21,6 +21,20 @@ test.each([
   "mcp__x__do_thing",
 ])("pede confirmação: %s", (name) => {
   expect(isReadOnlyTool(name)).toBe(false);
+});
+
+test("detalhe da confirmação: entrada curta sai inteira", () => {
+  const input = { title: "Atualizar runbook", body: "x".repeat(5000) };
+  expect(confirmDetail(input)).toBe(JSON.stringify(input, null, 1));
+});
+
+test("detalhe da confirmação: entrada longa avisa e corta em 20000", () => {
+  const input = { body: "x".repeat(30_000) };
+  const full = JSON.stringify(input, null, 1);
+  const detail = confirmDetail(input);
+  const lineEnd = detail.indexOf("\n");
+  expect(detail.slice(0, lineEnd)).toBe(`ATENÇÃO: a entrada tem ${full.length} caracteres; abaixo aparecem só os primeiros 20000. Recuse se precisar conferir tudo.`);
+  expect(detail.slice(lineEnd + 1)).toBe(full.slice(0, 20_000));
 });
 
 test("nome de conector", () => {

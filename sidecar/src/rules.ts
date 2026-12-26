@@ -21,6 +21,15 @@ export function isReadOnlyTool(toolName: string): boolean {
   return READS.test(name) && !WRITES.test(name) && !COMPOUND.test(name);
 }
 
+const MAX_CONFIRM_CHARS = 20_000;
+
+/** O que o usuário confere antes de autorizar: a entrada inteira ou, acima do teto, um corte declarado na primeira linha. */
+export function confirmDetail(input: unknown): string {
+  const detail = JSON.stringify(input, null, 1) ?? "";
+  if (detail.length <= MAX_CONFIRM_CHARS) return detail;
+  return `ATENÇÃO: a entrada tem ${detail.length} caracteres; abaixo aparecem só os primeiros ${MAX_CONFIRM_CHARS}. Recuse se precisar conferir tudo.\n${detail.slice(0, MAX_CONFIRM_CHARS)}`;
+}
+
 /** Motivo pelo qual um nome de conector não serve, ou null. */
 export function connectorNameProblem(name: string): string | null {
   if (!name) return "o conector está sem nome";
