@@ -536,7 +536,9 @@ impl Store {
 
 /// Caminho relativo da nota, sem a extensão.
 fn file_base(note: &Note) -> String {
-    let title: String = note.title.chars().filter(|c| !c.is_control() && !r#"/\:*?"<>|#^[]"#.contains(*c)).take(120).collect();
+    let mut title: String = note.title.chars().filter(|c| !c.is_control() && !r#"/\:*?"<>|#^[]"#.contains(*c)).take(120).collect();
+    // O sistema limita o nome a 255 bytes; sobra espaço para data, ` (N)` e `.md.tmp`.
+    title.truncate(title.floor_char_boundary(180));
     format!("Reuniões/{} {} {}", note.date, note.start.replace(':', ""), title.trim())
 }
 
@@ -687,6 +689,9 @@ mod tests {
         assert_eq!(store.replace(&b, &sample()).unwrap(), b);
         assert!(!vault.join(&a).exists());
         assert_eq!(store.list().unwrap().len(), 2);
+        // Título longo de caracteres de 2 bytes: o nome ainda cabe nos 255 bytes do sistema.
+        let long = store.save(&Note { title: "é".repeat(150), ..sample() }).unwrap();
+        assert!(vault.join(&long).exists() && long.rsplit('/').next().unwrap().len() <= 255, "{} bytes", long.len());
         // Nenhum temporário sobra.
         assert!(std::fs::read_dir(vault.join("Reuniões")).unwrap().all(|e| e.unwrap().path().extension().is_some_and(|x| x == "md")));
         std::fs::remove_dir_all(dir).unwrap();
