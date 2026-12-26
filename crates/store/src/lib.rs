@@ -300,6 +300,8 @@ pub struct ItemFilter {
     /// Prazo ≤ AAAA-MM-DD
     pub due_to: Option<String>,
     pub include_done: bool,
+    /// Máximo de linhas (padrão: 200).
+    pub limit: Option<usize>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -479,7 +481,7 @@ impl Store {
         if !f.include_done {
             sql += " AND done = 0";
         }
-        sql += " ORDER BY due IS NULL, due, date";
+        sql += &format!(" ORDER BY due IS NULL, due, date LIMIT {}", f.limit.unwrap_or(200));
         let rows = self
             .db
             .prepare(&sql)?
@@ -708,6 +710,7 @@ mod tests {
         let due: Vec<String> = store.items(&week).unwrap().into_iter().map(|r| r.item.text).collect();
         assert_eq!(due, ["Atualizar o runbook"]);
         assert_eq!(store.items(&ItemFilter { owner: Some("fulano".into()), ..Default::default() }).unwrap().len(), 1);
+        assert_eq!(store.items(&ItemFilter { limit: Some(1), ..Default::default() }).unwrap().len(), 1);
 
         // Leitura de bloco com contexto; caminho hostil é recusado.
         assert!(store.read(&path, Some("s35"), 1).unwrap().contains("move o deploy"));
