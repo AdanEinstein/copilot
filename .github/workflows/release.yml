@@ -56,11 +56,14 @@ jobs:
       # O workflow roda sempre na main (o checkout é que vai para a tag), então o cache serve de uma release para a outra.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      # O cache guarda que o script de build do sherpa-onnx-sys já rodou, mas não as libs nativas que ele baixa
-      # (target/sherpa-onnx-prebuilt). Se o crate recompila sem o script rodar de novo, o link não acha a lib
-      # (aconteceu na 0.2.2). Limpar o crate força o download a cada release.
+      # O cache não devolve inteiras as libs nativas que o script de build do sherpa-onnx-sys baixa
+      # (target/sherpa-onnx-prebuilt), e o script só confere se a pasta `lib` existe. Se o crate recompila,
+      # o link não acha a lib (aconteceu na 0.2.2). Apagar a pasta e limpar o crate força o download a cada release.
       - name: Libs nativas do sherpa-onnx
-        run: cargo clean --release -p sherpa-onnx-sys
+        run: |
+          ls -la target/sherpa-onnx-prebuilt target/sherpa-onnx-prebuilt/*/lib 2>&1 | head -30 || true
+          rm -rf target/sherpa-onnx-prebuilt
+          cargo clean --release -p sherpa-onnx-sys
 
       - name: Dependências
         run: |
