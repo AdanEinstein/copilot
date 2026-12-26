@@ -200,6 +200,11 @@ fn log(msg: &str) {
     }
 }
 
+/// Arquivo de registro, para o agente escrever nele também.
+pub(crate) fn log_path() -> Option<PathBuf> {
+    LOG.get().cloned()
+}
+
 fn elapsed(st: &State, state: &str) -> u64 {
     if matches!(state, "recording" | "paused") { st.recorded_secs.load(Relaxed) } else { 0 }
 }

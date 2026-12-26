@@ -97,7 +97,10 @@ impl Sidecar {
     }
 
     fn spawn(&self) -> Result<Proc> {
-        let mut child = command().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().context("iniciando o agente (sidecar)")?;
+        // Instalado não há terminal: o diagnóstico do agente vai para o registro do app.
+        let log = crate::log_path().filter(|_| !cfg!(debug_assertions)).and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
+        let stderr = log.map_or_else(Stdio::inherit, Stdio::from);
+        let mut child = command().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(stderr).spawn().context("iniciando o agente (sidecar)")?;
         let stdin = Arc::new(Mutex::new(child.stdin.take().unwrap()));
         let stdout = child.stdout.take().unwrap();
         let pending: Pending = Arc::default();
