@@ -1559,3 +1559,58 @@ pub fn run() {
             _ => {}
         });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn purge_keeps_sessions_without_note() {
+        let root = std::env::temp_dir().join(format!("copilot-purge-{}", std::process::id()));
+        let (noted, pending) = (root.join("20261225-100000"), root.join("20261225-110000"));
+        for dir in [&noted, &pending] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("mic.wav"), "x").unwrap();
+        }
+        std::fs::write(noted.join(NOTE_MARKER), "Reuniões/x.md").unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+
+        purge_old_audio(&root, 1, None);
+        assert!(noted.exists(), "ainda dentro do prazo");
+        purge_old_audio(&root, 0, Some(&noted));
+        assert!(noted.exists() && pending.exists(), "a sessão ativa não pode ser apagada");
+        purge_old_audio(&root, 0, None);
+        assert!(!noted.exists(), "prazo vencido e nota pronta");
+        assert!(pending.exists(), "sem nota, o áudio é tudo o que resta");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inherit_done_matches_text_or_sources() {
+        let item = |kind, text: &str, done, sources: &[u32]| Item { kind, text: text.into(), owner: None, due: None, done, sources: sources.to_vec() };
+        let inherits = |old: Item, new: Item| {
+            let mut new = [new];
+            inherit_done(&[old], &mut new);
+            new[0].done
+        };
+        let old = item(Kind::Task, "Enviar proposta", true, &[3, 4]);
+        assert!(inherits(old.clone(), item(Kind::Task, " enviar PROPOSTA ", false, &[9])), "mesmo texto");
+        assert!(inherits(old.clone(), item(Kind::Task, "Mandar a proposta", false, &[3, 4])), "mesmas falas");
+        assert!(!inherits(old.clone(), item(Kind::Pending, "Enviar proposta", false, &[3, 4])), "outro tipo");
+        assert!(!inherits(old, item(Kind::Task, "Marcar reunião", false, &[5])), "outro item");
+        assert!(!inherits(item(Kind::Task, "Enviar proposta", false, &[3]), item(Kind::Task, "Enviar proposta", false, &[3])), "antigo em aberto");
+        assert!(!inherits(item(Kind::Task, "a", true, &[]), item(Kind::Task, "b", false, &[])), "listas vazias não são a mesma origem");
+    }
+
+    #[test]
+    fn session_names() {
+        let started = session_started("20261225-143000-importado").unwrap();
+        assert_eq!(started.format("%Y-%m-%d %H:%M").to_string(), "2026-12-25 14:30");
+        assert!(session_started("20261225-143000").is_some());
+        assert!(session_started("x").is_none());
+        assert!(valid_session_name("20261225-143000-importado"));
+        for bad in ["../x", "a/b", "a\\b", "", ".", "..", "C:"] {
+            assert!(!valid_session_name(bad), "aceitou {bad:?}");
+        }
+    }
+}
