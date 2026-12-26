@@ -250,23 +250,39 @@ class Session {
   private closed = false;
   private turn?: { resolve: (v: Json) => void; reject: (e: Error) => void; started: number; first?: number; text: string };
   readonly q: Query;
+  /// A conversa acabou (encerrada pelo app ou porque o processo do agente terminou) e não aceita mais turnos.
+  dead = false;
 
-  constructor(private onDelta: (text: string) => void, open: (input: AsyncIterable<SDKUserMessage>) => Query) {
+  /// `onEnd`: quem guarda a sessão tira a própria referência, para ninguém reutilizar uma conversa morta.
+  constructor(private onDelta: (text: string) => void, open: (input: AsyncIterable<SDKUserMessage>) => Query, private onEnd: () => void = () => {}) {
     this.q = open(this.input());
-    this.pump().catch((e) => this.turn?.reject(e instanceof Error ? e : new Error(String(e))));
+    this.pump().then(
+      () => this.end(new Error("a conversa com o agente terminou")),
+      (e) => this.end(e instanceof Error ? e : new Error(String(e))),
+    );
   }
 
   private async *input(): AsyncGenerator<SDKUserMessage> {
     while (!this.closed) {
       while (this.inbox.length) yield this.inbox.shift()!;
+      if (this.closed) return; // encerrada durante o yield: ninguém mais chamaria wake
       await new Promise<void>((r) => (this.wake = r));
     }
   }
 
+  /// Único ponto que encerra a conversa, qualquer que seja o motivo.
+  private end(e: Error) {
+    if (this.dead) return;
+    this.dead = this.closed = true;
+    this.wake();
+    this.turn?.reject(e);
+    this.turn = undefined;
+    this.onEnd();
+  }
+
   /// Encerra a fila de entrada; o processo do agente termina sozinho.
   close() {
-    this.closed = true;
-    this.wake();
+    this.end(new Error("a conversa foi encerrada"));
   }
 
   private async pump() {
@@ -289,12 +305,16 @@ class Session {
 
   /// Envia um turno. Pedidos feitos enquanto outro responde esperam a vez.
   send(content: string | Content): Promise<Json> {
+    if (this.dead) return this.refuse();
     const turn = this.queue.catch(() => {}).then(() => this.start(content));
     this.queue = turn;
     return turn;
   }
 
+  private refuse = () => Promise.reject<Json>(new Error("a conversa com o agente foi encerrada; envie de novo"));
+
   private start(content: string | Content): Promise<Json> {
+    if (this.dead) return this.refuse(); // morreu enquanto este turno esperava a vez
     return new Promise((resolve, reject) => {
       this.turn = { resolve, reject, started: performance.now(), text: "" };
       const blocks: Content = typeof content === "string" ? [{ type: "text", text: content }] : content;
@@ -394,7 +414,7 @@ const confirmExternal: CanUseTool = async (toolName, input) => {
 const chats = new Map<string, Session>();
 async function openChat(thread: string, model: string | undefined, today: string) {
   const { servers, claude } = await externalServers();
-  return new Session(
+  const session: Session = new Session(
     (text) => notify("chat.delta", { thread, text }),
     (input) =>
       query({
@@ -409,7 +429,11 @@ async function openChat(thread: string, model: string | undefined, today: string
           includePartialMessages: true,
         },
       }),
+    () => {
+      if (chats.get(thread) === session) chats.delete(thread);
+    },
   );
+  return session;
 }
 
 // ---------- ações ao vivo (durante a reunião) ----------
@@ -441,10 +465,14 @@ function liveSession(model?: string): Session {
   if (!live || live.model !== model || live.turns >= LIVE_TURNS) {
     live?.session.close();
     const state = { model, turns: 0, muted: false } as NonNullable<typeof live>;
-    state.session = new Session(
+    const session: Session = new Session(
       (text) => state.muted || notify("live.delta", { text }),
       (input) => query({ prompt: input, options: liveOptions(model) }),
+      () => {
+        if (live?.session === session) live = null;
+      },
     );
+    state.session = session;
     live = state;
   }
   live.turns++;
@@ -486,7 +514,10 @@ async function describeScreen(p: Json) {
   if (!watcher || watcher.turns >= SCREEN_TURNS) {
     watcher?.session.close();
     const options = { ...base(p.model || "claude-haiku-5-5"), systemPrompt: SCREEN_SYSTEM, effort: "low" as const };
-    watcher = { session: new Session(() => {}, (input) => query({ prompt: input, options })), turns: 0 };
+    const session: Session = new Session(() => {}, (input) => query({ prompt: input, options }), () => {
+      if (watcher?.session === session) watcher = null;
+    });
+    watcher = { session, turns: 0 };
   }
   watcher.turns++;
   const reply = await watcher.session.send([await imageBlock(p.image), { type: "text", text: "Tela atual." }]);
@@ -510,7 +541,7 @@ const handlers: Record<string, (p: Json) => Promise<any> | any> = {
     const text = p.kind === "briefing" ? BRIEFING : p.kind === "onboarding" ? ONBOARDING : p.text;
     if (typeof p.thread !== "string" || typeof text !== "string" || !text.trim()) throw new Error("chat.send exige thread e text");
     let chat = chats.get(p.thread);
-    if (!chat) chats.set(p.thread, (chat = await openChat(p.thread, p.model, p.today ?? new Date().toISOString().slice(0, 10))));
+    if (!chat || chat.dead) chats.set(p.thread, (chat = await openChat(p.thread, p.model, p.today ?? new Date().toISOString().slice(0, 10))));
     return chat.send(text);
   },
   /// A configuração mudou: troca os conectores na conversa aberta, sem perder o histórico.
