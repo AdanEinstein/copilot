@@ -96,21 +96,26 @@ fn history(st: &State) -> Vec<Config> {
 }
 
 /// Confirma com o usuário, guarda o estado anterior e aplica.
-fn change(app: &AppHandle, title: &str, new: Config, undoing: bool) -> Result<Value> {
+/// `build` monta a configuração nova duas vezes: para o diálogo e, depois do "sim", sobre a
+/// configuração daquele momento, para não reverter o que o usuário mudou enquanto decidia.
+fn change(app: &AppHandle, title: &str, build: &dyn Fn(&Config) -> Result<Config>, undoing: bool) -> Result<Value> {
     let st = app.state::<State>();
     let old = st.cfg.lock().unwrap().clone();
-    let lines = diff(&old, &new);
+    let shown = build(&old)?;
+    let lines = diff(&old, &shown);
     if lines.is_empty() {
         return Ok(json!({ "applied": false, "message": "nada a mudar: a configuração já está assim" }));
     }
     if ask(app, json!({ "kind": "confirm", "title": title, "lines": lines }))? != true {
         return Ok(json!({ "applied": false, "message": "o usuário não confirmou" }));
     }
+    let current = st.cfg.lock().unwrap().clone();
+    let new = build(&current)?;
     let mut past = history(&st);
     if undoing {
         past.pop();
     } else {
-        past.push(old);
+        past.push(current);
         let excess = past.len().saturating_sub(HISTORY_LIMIT);
         past.drain(..excess);
     }
@@ -120,24 +125,26 @@ fn change(app: &AppHandle, title: &str, new: Config, undoing: bool) -> Result<Va
 }
 
 fn propose(app: &AppHandle, changes: &Map<String, Value>) -> Result<Value> {
-    let st = app.state::<State>();
-    let mut next = json!(*st.cfg.lock().unwrap());
-    for (key, value) in changes {
-        if next.get(key).is_none() {
-            bail!("campo de configuração desconhecido: {key}");
+    let build = |cfg: &Config| -> Result<Config> {
+        let mut next = json!(cfg);
+        for (key, value) in changes {
+            if next.get(key).is_none() {
+                bail!("campo de configuração desconhecido: {key}");
+            }
+            next[key] = value.clone();
         }
-        next[key] = value.clone();
-    }
-    // Desserializar valida os tipos: valor malformado não chega a virar configuração.
-    let next: Config = serde_json::from_value(next).context("valor inválido para a configuração")?;
-    change(app, "O copiloto quer alterar a configuração", next, false)
+        // Desserializar valida os tipos: valor malformado não chega a virar configuração.
+        serde_json::from_value(next).context("valor inválido para a configuração")
+    };
+    change(app, "O copiloto quer alterar a configuração", &build, false)
 }
 
 fn undo(app: &AppHandle) -> Result<Value> {
     let Some(previous) = history(&app.state::<State>()).pop() else {
         return Ok(json!({ "applied": false, "message": "não há mudança para desfazer" }));
     };
-    change(app, "Desfazer a última mudança de configuração", previous, true)
+    // ponytail: o desfazer restaura a foto inteira; o que mudou depois dela também volta atrás.
+    change(app, "Desfazer a última mudança de configuração", &|_| Ok(previous.clone()), true)
 }
 
 // ---------- segredos ----------
