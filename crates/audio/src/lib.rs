@@ -68,6 +68,8 @@ pub struct Capture {
     paused: Arc<AtomicBool>,
     /// Erros de stream + blocos descartados por fila cheia.
     pub errors: Arc<AtomicU64>,
+    /// Erros que o dispositivo reportou (ex.: desconectado). Não conta blocos descartados.
+    pub stream_errors: Arc<AtomicU64>,
     /// Descrição dos dispositivos abertos, na ordem de `Track::ALL`.
     pub devices: [String; 2],
 }
@@ -86,6 +88,7 @@ impl Capture {
             bus,
             paused,
             errors,
+            stream_errors: Arc::new(AtomicU64::new(0)),
             devices: [describe(&mic), describe(&sys)],
         };
         for (dev, track) in [(mic, Track::Mic), (sys, Track::System)] {
@@ -151,12 +154,12 @@ fn open(dev: &cpal::Device, track: Track, cap: &Capture, t0: Instant) -> Result<
     let cfg = if dev.supports_input() { dev.default_input_config() } else { dev.default_output_config() }?;
     let (channels, rate) = (cfg.channels() as usize, cfg.sample_rate());
     let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(256);
-    let errors = cap.errors.clone();
+    let (errors, stream_errors) = (cap.errors.clone(), cap.stream_errors.clone());
 
     let stream = match cfg.sample_format() {
-        SampleFormat::F32 => build::<f32>(dev, cfg.config(), channels, tx, errors, track),
-        SampleFormat::I16 => build::<i16>(dev, cfg.config(), channels, tx, errors, track),
-        SampleFormat::I32 => build::<i32>(dev, cfg.config(), channels, tx, errors, track),
+        SampleFormat::F32 => build::<f32>(dev, cfg.config(), channels, tx, errors, stream_errors, track),
+        SampleFormat::I16 => build::<i16>(dev, cfg.config(), channels, tx, errors, stream_errors, track),
+        SampleFormat::I32 => build::<i32>(dev, cfg.config(), channels, tx, errors, stream_errors, track),
         other => Err(anyhow!("formato de amostra não suportado: {other:?}")),
     }?;
     stream.play()?;
@@ -213,6 +216,7 @@ fn build<T>(
     channels: usize,
     tx: mpsc::SyncSender<Vec<f32>>,
     errors: Arc<AtomicU64>,
+    stream_errors: Arc<AtomicU64>,
     track: Track,
 ) -> Result<cpal::Stream>
 where
@@ -232,6 +236,7 @@ where
         move |e| {
             eprintln!("stream {track:?}: {e}");
             errors.fetch_add(1, Relaxed);
+            stream_errors.fetch_add(1, Relaxed);
         },
         None,
     )?;
