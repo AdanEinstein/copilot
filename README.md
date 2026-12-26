@@ -59,6 +59,29 @@ Outras distribuições Linux:
 curl -fLo ~/Copilot.AppImage https://github.com/AdanEinstein/copilot/releases/latest/download/Copilot-linux-amd64.AppImage && chmod +x ~/Copilot.AppImage && ~/Copilot.AppImage
 ```
 
+### Pedir a um agente
+
+Cole este prompt no Claude Code, no Codex, no Cursor ou em qualquer agente com acesso ao terminal:
+
+```text
+Instale o Copilot de reuniões (https://github.com/AdanEinstein/copilot) nesta máquina.
+
+1. Descubra o sistema operacional e a arquitetura.
+2. Baixe o instalador da versão mais recente. O endereço é https://github.com/AdanEinstein/copilot/releases/latest/download/ seguido do nome do arquivo:
+   - Windows x64: Copilot-windows-x64-setup.exe. Execute o instalador.
+   - macOS em Apple Silicon: Copilot-macos-arm64.dmg. Monte a imagem, copie Copilot.app para /Applications e desmonte.
+   - Ubuntu ou Debian amd64: Copilot-linux-amd64.deb. Instale com "sudo apt install ./Copilot-linux-amd64.deb".
+   - Outro Linux amd64: Copilot-linux-amd64.AppImage. Salve em ~/Copilot.AppImage e dê permissão de execução.
+   Se o sistema ou a arquitetura não estiver na lista, pare e me avise: não há instalador.
+3. Mostre cada comando que pede senha ou privilégio de administrador antes de rodar.
+4. Confira com "claude --version" se o Claude Code está instalado. O Copilot depende dele, instalado e logado, e o instalador não o embute. Se faltar, só me avise.
+5. No fim, diga o que foi instalado, onde ficou e como abrir. No macOS, lembre que o app não é assinado pela Apple: na primeira vez, é botão direito no app e Abrir.
+```
+
+### Atualizações
+
+A partir da 0.2.0, o app avisa ao abrir a janela quando há versão nova no GitHub. O botão **Baixar atualização** baixa o instalador no Windows e no macOS e abre a página da versão no Linux, onde há `.deb` e AppImage. Nada é instalado sozinho. Quem está na 0.1.0 instala a 0.2.0 à mão uma vez: a checagem entrou nela.
+
 ## Desenvolvimento
 
 Plano e decisões: [PLANO.md](PLANO.md). Medições da Fase 1: [docs/MEDICOES.md](docs/MEDICOES.md).

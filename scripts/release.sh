@@ -7,6 +7,7 @@ cd "$(dirname "$0")/.."
 
 version=$(sed -n 's/^  "version": "\(.*\)",$/\1/p' src-tauri/tauri.conf.json)
 [ -n "$version" ] || { echo "versão não encontrada em src-tauri/tauri.conf.json" >&2; exit 1; }
+grep -q "\"softwareVersion\": \"$version\"" docs/index.html || { echo "docs/index.html ainda não está na versão $version" >&2; exit 1; }
 [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "há mudanças sem commit" >&2; exit 1; }
 git fetch --quiet origin main
 [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || { echo "HEAD não é o origin/main: faça push antes" >&2; exit 1; }
