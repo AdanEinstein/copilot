@@ -451,7 +451,13 @@ nav .import input {
   margin: 4px 0 6px;
 }
 
-nav .import button {
+nav .pending {
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+
+nav .import button,
+nav .pending button {
   display: inline-block;
   width: auto;
   border-color: var(--line);

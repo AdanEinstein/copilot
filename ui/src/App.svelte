@@ -12,6 +12,7 @@
   type Screen = { secs: number; text: string };
   type Note = { title: string; date: string; start: string; duration_min: number; summary: string; items: Item[]; lines: Line[]; actions?: Action[]; screens?: Screen[] };
   type Meta = { path: string; date: string; start: string; title: string };
+  type Pending = { name: string; started: string; minutes: number }; // started: AAAA-MM-DD HH:MM
   type Config = { notes_dir: string; model_quality: string; model_live: string; stt_model: string; glossary: string[]; audio_retention_days: number; live_transcription: boolean; hotkey_record: string; hotkey_suggest: string; hotkey_explain: string; panel_hidden_from_share: boolean; screen_context: boolean; screen_interval_secs: number; connectors: unknown[]; claude_connectors: boolean; trusted_tools: string[]; onboarded: boolean };
   /// Pergunta do agente que só o usuário responde: confirmação ou campo seguro.
   type Ask = { id: number; kind: "confirm" | "secret"; title: string; lines: string[]; allow_always?: boolean };
@@ -51,6 +52,8 @@
   let secret = $state("");
   let importing = $state("");
   let discarding = $state(false);
+  let pending = $state<Pending[]>([]);
+  let deleting = $state(""); // gravação sem nota com "Apagar" armado
   let starting = $state(false);
   let sending = $state(false); // importação em andamento
   let replacing = $state(false); // "Extrair de novo" esperando a confirmação
@@ -80,6 +83,17 @@
 
   async function refresh() {
     notes = (await run<Meta[]>("notes_list")) ?? [];
+  }
+
+  /// Gravações que ficaram sem nota. Núcleo antigo não tem o comando: trata como nenhuma.
+  async function refreshPending() {
+    pending = await invoke<Pending[]>("sessions_pending").catch(() => []);
+  }
+
+  async function deleteSession(name: string) {
+    deleting = "";
+    await run("session_delete", { name });
+    await refreshPending();
   }
 
   async function open(path: string, block?: number) {
@@ -171,6 +185,11 @@
     const timer = setTimeout(() => (discarding = false), 5000);
     return () => clearTimeout(timer);
   });
+  $effect(() => {
+    if (!deleting) return;
+    const timer = setTimeout(() => (deleting = ""), 5000);
+    return () => clearTimeout(timer);
+  });
 
   // Acompanha o texto novo do chat, medindo antes de o DOM mudar; quem subiu para reler fica onde está.
   $effect.pre(() => {
@@ -184,6 +203,7 @@
       listen<Status>("status", async (e) => {
         const { note } = e.payload;
         applyStatus(e.payload);
+        if (status.state === "idle" || status.state === "error") refreshPending();
         if (note) {
           await refresh();
           await open(note);
@@ -210,6 +230,7 @@
       if (c && !c.onboarded) send("onboarding");
     });
     refresh();
+    refreshPending();
     const timer = setInterval(() => {
       if (status.state === "recording") elapsed += 1;
       else if (!recording) elapsed = 0;
@@ -286,6 +307,21 @@
     {:else}
       <p class="empty">Nenhuma nota ainda. Grave uma reunião para começar.</p>
     {/each}
+    {#if pending.length}
+      <h2>Gravações sem nota</h2>
+      {#each pending as p (p.name)}
+        <div class="pending">
+          <small>{day(p.started.slice(0, 10))} · {p.started.slice(11)} · {p.minutes} min</small>
+          <button disabled={recording || working} onclick={() => run("session_reprocess", { name: p.name })}>Gerar nota</button>
+          {#if deleting === p.name}
+            <button class="keep" onclick={() => (deleting = "")}>Manter</button>
+            <button class="danger" disabled={working} onclick={() => deleteSession(p.name)}>Apagar o áudio</button>
+          {:else}
+            <button class="danger" disabled={working} onclick={() => (deleting = p.name)}>Apagar</button>
+          {/if}
+        </div>
+      {/each}
+    {/if}
     <form
       class="import"
       onsubmit={(e) => {
