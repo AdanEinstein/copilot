@@ -26,6 +26,7 @@ store = { path = "../crates/store" }
 tauri-plugin-global-shortcut = "2"
 keyring = "4.2.0"
 tauri-plugin-notification = "2"
+tauri-plugin-single-instance = "2"
 png = "0.18"
 
 [target.'cfg(target_os = "linux")'.dependencies]
