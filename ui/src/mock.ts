@@ -4,6 +4,7 @@ import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
 
 const path = "Reuniões/2026-12-22 1000 Deploy da API de pagamentos.md";
+const cite = (block: number) => `[[${path.replace(".md", "")}#^s${block}]]`;
 const note = {
   title: "Deploy da API de pagamentos",
   date: "2026-12-22",
@@ -22,17 +23,40 @@ const note = {
     { id: 33, secs: 48, speaker: "Outros", text: "Fechado, deploy na quinta. A Marina manda as credenciais de homologação até amanhã." },
     { id: 34, secs: 66, speaker: "Outros", text: "E quem aprova a janela de manutenção? Isso ninguém sabe ainda." },
   ],
+  actions: [{ secs: 70, kind: "Sugerir resposta", text: `Pergunta: quem aprova a janela de manutenção?\nResposta: Ainda está **em aberto** ${cite(34)}.`, image: null }],
+  screens: [{ secs: 40, text: "Azure DevOps aberto no pipeline da API de pagamentos, com a etapa de homologação em vermelho." }],
 };
-const cite = (block: number) => `[[${path.replace(".md", "")}#^s${block}]]`;
-const status = (state: string, note: string | null = null) => emit("status", { state, message: null, note });
+let current = "idle";
+let secs = 0; // segundos gravados, sem contar pausas
+setInterval(() => current === "recording" && secs++, 1000);
+const status = (state: string, note: string | null = null) => {
+  current = state;
+  if (state !== "recording" && state !== "paused") secs = 0;
+  return emit("status", { state, message: null, note, elapsed_secs: secs });
+};
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let meter = 0;
+let pending = [{ name: "20261221-150000", started: "2026-12-21 15:00", minutes: 42 }];
 
 mockIPC(
-  async (cmd) => {
+  async (cmd, args) => {
     switch (cmd) {
       case "status":
-        return { state: "idle", message: null, note: null };
+        return { state: current, message: null, note: null, elapsed_secs: secs };
+      case "sessions_pending":
+        return pending;
+      case "session_reprocess":
+        await status("transcribing");
+        await wait(1200);
+        pending = [];
+        return status("idle", path);
+      case "session_delete":
+        pending = [];
+        return;
+      case "config_set":
+        return [];
+      case "chat_interrupt":
+        return;
       case "notes_list":
         return [{ path, date: note.date, start: note.start, title: note.title }];
       case "note_get":
@@ -47,7 +71,7 @@ mockIPC(
         meter = window.setInterval(() => emit("levels", [Math.random() * 0.1, Math.random() * 0.1]), 150);
         return status("recording");
       case "record_pause":
-        return;
+        return status((args as { paused: boolean }).paused ? "paused" : "recording");
       case "record_discard":
         clearInterval(meter);
         return status("idle");
