@@ -84,11 +84,59 @@ fn show(value: &Value) -> String {
     }
 }
 
-/// Linhas "campo: antes → depois" dos campos que diferem.
+/// O que o usuário autoriza ao aceitar o conector: comando ou endereço inteiros, e só os
+/// nomes das variáveis que recebem segredo.
+fn describe(c: &Connector) -> String {
+    let command = || std::iter::once(&c.command).chain(&c.args).map(String::as_str).collect::<Vec<_>>().join(" ");
+    let target = match c.kind.as_str() {
+        "claude-code" => String::new(),
+        "stdio" => format!(": {}", command()),
+        "http" => format!(": {}", c.url),
+        _ => format!(": {} {}", command(), c.url), // tipo desconhecido: mostra tudo
+    };
+    let mut secrets: Vec<&str> = c.env.keys().chain(c.headers.keys()).map(String::as_str).collect();
+    secrets.sort_unstable();
+    let secrets = if secrets.is_empty() { String::new() } else { format!(" · segredos: {}", secrets.join(", ")) };
+    format!("\"{}\" ({}){target}{secrets}", c.name, c.kind)
+}
+
+fn diff_connectors(old: &[Connector], new: &[Connector]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for c in new.iter().filter(|c| !old.iter().any(|o| json!(o) == json!(c))) {
+        lines.push(if old.iter().any(|o| o.name == c.name) { format!("conector alterado \"{}\": {}", c.name, describe(c)) } else { format!("conector novo {}", describe(c)) });
+    }
+    lines.extend(old.iter().filter(|o| !new.iter().any(|c| c.name == o.name)).map(|o| format!("conector removido \"{}\"", o.name)));
+    lines
+}
+
+fn diff_list(old: &[String], new: &[String]) -> Vec<String> {
+    let added = new.iter().filter(|t| !old.contains(t)).map(|t| format!("+ {t}"));
+    added.chain(old.iter().filter(|t| !new.contains(t)).map(|t| format!("− {t}"))).collect()
+}
+
+/// Uma linha por mudança, para o usuário conferir antes de aceitar.
 fn diff(old: &Config, new: &Config) -> Vec<String> {
-    let (old, new) = (json!(old), json!(new));
-    let fields = old.as_object().into_iter().flatten();
-    fields.filter(|(k, v)| new[k.as_str()] != **v).map(|(k, v)| format!("{k}: {} → {}", show(v), show(&new[k.as_str()]))).collect()
+    let (before, after) = (json!(old), json!(new));
+    let mut lines = Vec::new();
+    for (k, v) in before.as_object().into_iter().flatten().filter(|(k, v)| after[k.as_str()] != **v) {
+        let changes = match k.as_str() {
+            "connectors" => diff_connectors(&old.connectors, &new.connectors),
+            "glossary" => diff_list(&old.glossary, &new.glossary),
+            "trusted_tools" => diff_list(&old.trusted_tools, &new.trusted_tools),
+            _ => {
+                lines.push(format!("{k}: {} → {}", show(v), show(&after[k.as_str()])));
+                continue;
+            }
+        };
+        if changes.is_empty() {
+            lines.push(format!("{k}: só a ordem ou repetições mudam"));
+        } else if k == "connectors" {
+            lines.extend(changes);
+        } else {
+            lines.push(format!("{k}: {}", changes.join(", ")));
+        }
+    }
+    lines
 }
 
 fn history(st: &State) -> Vec<Config> {
