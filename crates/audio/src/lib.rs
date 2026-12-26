@@ -322,17 +322,27 @@ pub fn record_wav(rx: mpsc::Receiver<PcmChunk>, dir: &Path) -> Result<()> {
 
 /// Lê um WAV 16 kHz mono como fluxo de blocos de 100 ms (mesmo formato do barramento).
 pub fn read_wav(path: &Path, track: Track) -> Result<impl Iterator<Item = PcmChunk>> {
-    let mut reader = hound::WavReader::open(path).with_context(|| format!("abrindo {}", path.display()))?;
+    let reader = hound::WavReader::open(path).with_context(|| format!("abrindo {}", path.display()))?;
     let spec = reader.spec();
     if spec.sample_rate != RATE || spec.channels != 1 || spec.bits_per_sample != 16 {
         return Err(anyhow!("{}: esperado 16 kHz mono i16, veio {spec:?}", path.display()));
     }
-    let samples: Vec<f32> = reader.samples::<i16>().map(|s| s.map(|v| v as f32 / i16::MAX as f32)).collect::<Result<_, _>>()?;
-    let block = RATE as usize / 10;
-    Ok((0..samples.len()).step_by(block).map(move |i| PcmChunk {
-        track,
-        start: i as u64,
-        samples: samples[i..(i + block).min(samples.len())].into(),
+    let name = path.display().to_string();
+    // ponytail: a assinatura não tem canal de erro; uma leitura que falha no meio encerra o fluxo com aviso.
+    let mut samples = reader
+        .into_samples::<i16>()
+        .map_while(move |s| s.map_err(|e| eprintln!("lendo {name}: {e}")).ok())
+        .map(|v| v as f32 / i16::MAX as f32)
+        .fuse();
+    let mut start = 0u64;
+    Ok(std::iter::from_fn(move || {
+        let block: Vec<f32> = samples.by_ref().take(RATE as usize / 10).collect();
+        if block.is_empty() {
+            return None;
+        }
+        let chunk = PcmChunk { track, start, samples: block.into() };
+        start += chunk.samples.len() as u64;
+        Some(chunk)
     }))
 }
 
@@ -380,6 +390,20 @@ mod tests {
                 assert!(level > min && level < max, "{rate}: {freq} Hz com rms {level}");
             }
         }
+    }
+
+    #[test]
+    fn read_wav_streams_blocks() {
+        let dir = std::env::temp_dir().join(format!("copilot-audio-blocos-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bus = Bus::default();
+        let rx = bus.subscribe();
+        bus.publish(PcmChunk { track: Track::Mic, start: 0, samples: sine(440.0, RATE, 0.25).into() });
+        bus.close();
+        record_wav(rx, &dir).unwrap();
+        let got: Vec<(u64, usize)> = read_wav(&dir.join("mic.wav"), Track::Mic).unwrap().map(|c| (c.start, c.samples.len())).collect();
+        assert_eq!(got, [(0, 1600), (1600, 1600), (3200, 800)]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
