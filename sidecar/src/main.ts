@@ -63,8 +63,18 @@ async function onLine(line: string) {
 function cleanEnv(): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !/^(CLAUDE|ANTHROPIC)/.test(k)) env[k] = v;
-  return { ...env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" };
+  return {
+    ...env,
+    CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+    // Sem rede, o padrão (10 tentativas) segurou o app por 3 min antes de avisar.
+    CLAUDE_CODE_MAX_RETRIES: "2",
+  };
 }
+
+/// Motivo legível de uma resposta que falhou. O CLI devolve erro de API como
+/// `subtype: "success"` com `is_error` e o texto do erro em `result`.
+const failure = (m: { subtype: string; result?: string }) => m.result?.trim() || m.subtype;
 
 /// Compilado (`bun build --compile`), o sidecar não carrega o binário de 311 MB que vem
 /// no SDK: usa o Claude CLI já instalado e logado na máquina. Apps gráficos não herdam
@@ -145,7 +155,7 @@ async function extract(p: Json) {
   const q = query({ prompt, options: { ...base(p.model), systemPrompt: EXTRACT_SYSTEM, outputFormat: { type: "json_schema", schema: EXTRACT_SCHEMA } } });
   for await (const m of q) {
     if (m.type !== "result") continue;
-    if (m.subtype !== "success" || !m.structured_output) throw new Error(`extração falhou: ${m.subtype}`);
+    if (m.subtype !== "success" || m.is_error || !m.structured_output) throw new Error(failure(m));
     return { note: m.structured_output, usage: m.usage, cost_usd: m.total_cost_usd, duration_ms: m.duration_ms };
   }
   throw new Error("extração terminou sem resultado");
@@ -201,31 +211,33 @@ const chatSystem = (today: string) => `Você é o copiloto de trabalho do usuár
 - Se as notas não trazem a resposta, diga "Não encontrei isso nas notas." e, se ajudar, o que foi encontrado de mais próximo. Não complete com suposição.
 - Responda em português do Brasil, direto e curto: o usuário lê isso no meio do trabalho.`;
 
-class Chat {
+type Content = Extract<SDKUserMessage["message"]["content"], unknown[]>;
+
+/// Conversa de vários turnos com streaming: o chat da memória e as ações ao vivo.
+/// `open` recebe a fila de mensagens e devolve a consulta (nova ou pré-aquecida).
+class Session {
   private inbox: SDKUserMessage[] = [];
   private wake = () => {};
+  private closed = false;
   private turn?: { resolve: (v: Json) => void; reject: (e: Error) => void; started: number; first?: number; text: string };
   readonly q: Query;
 
-  constructor(readonly thread: string, model: string | undefined, today: string) {
-    this.q = query({
-      prompt: this.input(),
-      options: {
-        ...base(model),
-        systemPrompt: chatSystem(today),
-        mcpServers: { memoria: memory },
-        allowedTools: ["mcp__memoria__search_notes", "mcp__memoria__read_note", "mcp__memoria__list_items"], // só leitura
-        includePartialMessages: true,
-      },
-    });
+  constructor(private onDelta: (text: string) => void, open: (input: AsyncIterable<SDKUserMessage>) => Query) {
+    this.q = open(this.input());
     this.pump().catch((e) => this.turn?.reject(e instanceof Error ? e : new Error(String(e))));
   }
 
   private async *input(): AsyncGenerator<SDKUserMessage> {
-    for (;;) {
+    while (!this.closed) {
       while (this.inbox.length) yield this.inbox.shift()!;
       await new Promise<void>((r) => (this.wake = r));
     }
+  }
+
+  /// Encerra a fila de entrada; o processo do agente termina sozinho.
+  close() {
+    this.closed = true;
+    this.wake();
   }
 
   private async pump() {
@@ -235,26 +247,112 @@ class Chat {
       if (m.type === "stream_event" && m.event.type === "content_block_delta" && m.event.delta.type === "text_delta") {
         t.first ??= performance.now();
         t.text += m.event.delta.text;
-        notify("chat.delta", { thread: this.thread, text: m.event.delta.text });
+        this.onDelta(m.event.delta.text);
       } else if (m.type === "result") {
         this.turn = undefined;
-        if (m.subtype !== "success") t.reject(new Error(`chat falhou: ${m.subtype}`));
+        if (m.subtype !== "success" || m.is_error) t.reject(new Error(failure(m)));
         else t.resolve({ text: m.result, ttft_ms: t.first ? Math.round(t.first - t.started) : null, duration_ms: m.duration_ms, usage: m.usage, cost_usd: m.total_cost_usd });
       }
     }
   }
 
-  send(text: string): Promise<Json> {
-    if (this.turn) return Promise.reject(new Error("já existe uma resposta em andamento nesta conversa"));
+  private queue: Promise<unknown> = Promise.resolve();
+
+  /// Envia um turno. Pedidos feitos enquanto outro responde esperam a vez.
+  send(content: string | Content): Promise<Json> {
+    const turn = this.queue.catch(() => {}).then(() => this.start(content));
+    this.queue = turn;
+    return turn;
+  }
+
+  private start(content: string | Content): Promise<Json> {
     return new Promise((resolve, reject) => {
       this.turn = { resolve, reject, started: performance.now(), text: "" };
-      this.inbox.push({ type: "user", message: { role: "user", content: [{ type: "text", text }] }, parent_tool_use_id: null });
+      const blocks: Content = typeof content === "string" ? [{ type: "text", text: content }] : content;
+      this.inbox.push({ type: "user", message: { role: "user", content: blocks }, parent_tool_use_id: null });
       this.wake();
     });
   }
 }
 
-const chats = new Map<string, Chat>();
+const chats = new Map<string, Session>();
+const openChat = (thread: string, model: string | undefined, today: string) =>
+  new Session(
+    (text) => notify("chat.delta", { thread, text }),
+    (input) =>
+      query({
+        prompt: input,
+        options: {
+          ...base(model),
+          systemPrompt: chatSystem(today),
+          mcpServers: { memoria: memory },
+          allowedTools: ["mcp__memoria__search_notes", "mcp__memoria__read_note", "mcp__memoria__list_items"], // só leitura
+          includePartialMessages: true,
+        },
+      }),
+  );
+
+// ---------- ações ao vivo (durante a reunião) ----------
+
+const LIVE_SYSTEM = `Você é o copiloto do usuário durante uma reunião ao vivo. Ele lê sua resposta num painel pequeno enquanto conversa: seja muito breve e vá direto ao ponto. Responda em português do Brasil.
+
+A transcrição é automática e erra nomes e termos técnicos, principalmente os em inglês; "Eu" é o usuário e "Outros" são os demais participantes. Leia o que foi dito pelo sentido, não pela grafia.
+
+Você recebe um de dois pedidos.
+
+SUGERIR RESPOSTA: chegam os últimos minutos da transcrição e trechos da memória de reuniões anteriores, cada um com um campo cite. Encontre a última pergunta feita ao usuário e responda neste formato, sem mais nada:
+Pergunta: <a pergunta em uma linha, com os termos corrigidos>
+Resposta: <o que o usuário pode dizer em voz alta, em primeira pessoa, de 1 a 3 frases>
+Fontes: <os campos cite dos trechos usados, copiados exatamente; omita a linha se não usou nenhum>
+Use só a transcrição e os trechos da memória. Se eles não bastam, a Resposta começa com "Não tenho contexto suficiente." e segue com uma forma honesta de adiar, dizendo o que falta confirmar. Não invente fatos, datas nem nomes.
+
+EXPLICAR TELA: chega um recorte da tela (slide, diagrama, código, erro, planilha) e a transcrição recente. Explique o que está ali em até 5 frases, começando pelo essencial e ligando ao que está sendo discutido quando fizer sentido. Se algo no recorte estiver ilegível, diga. O usuário pode fazer perguntas de acompanhamento em seguida.`;
+
+const liveOptions = (model?: string): Options => ({ ...base(model || "claude-haiku-5-5"), systemPrompt: LIVE_SYSTEM, includePartialMessages: true, effort: "low" });
+
+/// Uma sessão por reunião, usada por todas as ações ao vivo. Ela é "acordada" quando a
+/// gravação começa: a primeira chamada de um processo novo levou 3,4 s até o primeiro
+/// token; as seguintes, na mesma sessão, 0,5 s. As ações também enxergam as anteriores.
+// ponytail: o contexto cresce a cada ação; a sessão é trocada a cada LIVE_TURNS ações.
+const LIVE_TURNS = 30;
+let live: { session: Session; model?: string; turns: number; muted: boolean } | null = null;
+
+function liveSession(model?: string): Session {
+  if (!live || live.model !== model || live.turns >= LIVE_TURNS) {
+    live?.session.close();
+    const state = { model, turns: 0, muted: false } as NonNullable<typeof live>;
+    state.session = new Session(
+      (text) => state.muted || notify("live.delta", { text }),
+      (input) => query({ prompt: input, options: liveOptions(model) }),
+    );
+    live = state;
+  }
+  live.turns++;
+  return live.session;
+}
+
+/// Primeiro turno, sem aparecer no painel: sobe o processo, abre a conexão e aquece o cache do prompt.
+async function wake(model?: string) {
+  const session = liveSession(model);
+  const state = live!;
+  state.muted = true;
+  await session.send("A reunião começou. Responda apenas: pronto.").finally(() => (state.muted = false));
+}
+
+type LiveLine = { secs: number; speaker: string; text: string };
+const transcript = (lines: LiveLine[]) => lines.map((l) => `${l.speaker}: ${l.text}`).join("\n") || "(ainda sem fala transcrita)";
+const glossaryLine = (g?: string[]) => (g?.length ? `Glossário (grafia correta dos termos): ${g.join(", ")}\n\n` : "");
+
+function suggest(p: Json) {
+  const hits = (p.hits as Json[]).map((h) => `- ${h.date} · ${h.title} · ${h.text}  cite: ${cite(h.path, h.block)}`).join("\n");
+  return `SUGERIR RESPOSTA\n\n${glossaryLine(p.glossary)}Memória de reuniões anteriores:\n${hits || "(nada encontrado)"}\n\nTranscrição dos últimos minutos:\n${transcript(p.window)}`;
+}
+
+async function explain(p: Json): Promise<Content> {
+  const bytes = await Bun.file(p.image).arrayBuffer();
+  const text = `EXPLICAR TELA\n\n${glossaryLine(p.glossary)}Transcrição dos últimos minutos:\n${transcript(p.window ?? [])}${p.question ? `\n\nPergunta do usuário: ${p.question}` : ""}`;
+  return [{ type: "image", source: { type: "base64", media_type: "image/png", data: Buffer.from(bytes).toString("base64") } }, { type: "text", text }];
+}
 
 // ---------- métodos ----------
 
@@ -267,8 +365,19 @@ const handlers: Record<string, (p: Json) => Promise<any> | any> = {
   "chat.send": (p) => {
     if (typeof p.thread !== "string" || typeof p.text !== "string" || !p.text.trim()) throw new Error("chat.send exige thread e text");
     let chat = chats.get(p.thread);
-    if (!chat) chats.set(p.thread, (chat = new Chat(p.thread, p.model, p.today ?? new Date().toISOString().slice(0, 10))));
+    if (!chat) chats.set(p.thread, (chat = openChat(p.thread, p.model, p.today ?? new Date().toISOString().slice(0, 10))));
     return chat.send(p.text);
+  },
+  "live.warm": (p) => wake(p.model),
+  "live.suggest": (p) => liveSession(p.model).send(suggest(p)),
+  "live.explain": async (p) => liveSession(p.model).send(await explain(p)),
+  "live.followup": (p) => {
+    if (!live) throw new Error("não há ação ao vivo para continuar");
+    return liveSession(live.model).send(String(p.text));
+  },
+  "live.stop": () => {
+    live?.session.close();
+    live = null;
   },
   "chat.interrupt": (p) => chats.get(p.thread)?.q.interrupt(),
   shutdown: () => setTimeout(() => process.exit(0), 10),

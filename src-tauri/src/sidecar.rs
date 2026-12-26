@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -32,11 +32,19 @@ pub struct Sidecar {
     next_id: AtomicU64,
     last_used: Mutex<Instant>,
     handler: Handler,
+    /// Ligado durante a gravação: o agente pré-aquecido não pode ser encerrado por ociosidade.
+    pub keep_alive: AtomicBool,
 }
 
 impl Sidecar {
     pub fn new(handler: Handler) -> Arc<Self> {
-        let sidecar = Arc::new(Sidecar { proc: Mutex::new(None), next_id: AtomicU64::new(1), last_used: Mutex::new(Instant::now()), handler });
+        let sidecar = Arc::new(Sidecar {
+            proc: Mutex::new(None),
+            next_id: AtomicU64::new(1),
+            last_used: Mutex::new(Instant::now()),
+            handler,
+            keep_alive: AtomicBool::new(false),
+        });
         let weak = Arc::downgrade(&sidecar);
         std::thread::spawn(move || {
             while let Some(s) = weak.upgrade() {
@@ -112,9 +120,13 @@ impl Sidecar {
         Ok(proc)
     }
 
+    pub fn running(&self) -> bool {
+        self.proc.lock().unwrap().as_mut().is_some_and(|p| p.child.try_wait().ok().flatten().is_none())
+    }
+
     fn reap_if_idle(&self) {
         let mut proc = self.proc.lock().unwrap();
-        let idle = self.last_used.lock().unwrap().elapsed() > IDLE;
+        let idle = !self.keep_alive.load(Relaxed) && self.last_used.lock().unwrap().elapsed() > IDLE;
         if idle && proc.as_ref().is_some_and(|p| p.pending.lock().unwrap().is_empty()) {
             kill(proc.take());
         }

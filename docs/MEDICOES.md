@@ -156,11 +156,11 @@ No chat, o primeiro texto só sai depois das chamadas de ferramenta. Trocar o mo
 | A3.1–A3.4 | Ida e volta, busca sem acento, edição manual, reconstrução do índice | ok (teste automático) |
 | A4.1–A4.4 | Extração com origem real, streaming com citação, "não encontrei", encerra ao fechar o stdin | ok, no fonte e no sidecar compilado |
 | A5.1 | Gravar só por ação explícita; indicador na janela e na bandeja | código pronto; indicador da janela visto com dados de exemplo · **bandeja não conferida visualmente** |
-| A5.2 | Pausar, retomar, descartar | código pronto · **não exercitado no app real** |
+| A5.2 | Pausar, retomar, descartar | ok no app real: 10 s gravados com 5 s de pausa no meio geraram WAV de 10,01 s; descartar apagou a pasta do áudio |
 | A5.3 | Parar gera a nota sozinho | ok (autoteste no build de release) |
 | A5.4 | Nota abre no Obsidian com links funcionando | **não verificado** |
 | A5.5 | Chat cita e o clique mostra o trecho | ok com dados de exemplo no navegador · resposta com citação ok no app real |
-| A5.6 | Sem rede: transcreve e avisa | código pronto · **não testado sem rede** |
+| A5.6 | Sem rede: transcreve e avisa | ok, com a rede do agente bloqueada por proxy inválido: nota salva só com a transcrição em 8,2 s, aviso com o motivo, chat devolve erro, e "Extrair de novo" recuperou a nota com a rede de volta |
 
 Não consigo clicar numa janela nativa daqui. A interface foi exercitada no navegador com dados de exemplo; o app real, pelo autoteste (`COPILOT_SELFTEST`), que confirmou que a janela carregou e leu as notas pelo IPC real.
 
@@ -170,4 +170,69 @@ Não consigo clicar numa janela nativa daqui. A interface foi exercitada no nave
 2. **A webview é o maior custo de RAM**, não o Rust nem o agente. Manter o app na bandeja com a janela fechada é o que segura o repouso.
 3. **O instalador depende do Claude Code instalado.** Embutir custaria 311 MB.
 4. **Parakeet confirmado como padrão** nesta CPU; Whisper turbo é 5 a 8× mais lento e usa o dobro de RAM.
-5. **O `touch` não invalida o cache do cargo nesta versão**: medições de build incremental precisam de mudança real no arquivo.
+5. **Sem rede, o agente levava 184 s para desistir** (10 tentativas do CLI) e devolvia o erro de API como resposta normal. Corrigido: `CLAUDE_CODE_MAX_RETRIES=2` e leitura de `is_error`; agora falha em 8 s com o motivo.
+6. **O `touch` não invalida o cache do cargo nesta versão**: medições de build incremental precisam de mudança real no arquivo.
+
+---
+
+# Fase 2 — ações ao vivo (2026-12-25)
+
+Iniciada antes da validação da Fase 1 no Windows, por decisão sua. **Tudo abaixo foi medido no Linux (GNOME Wayland), onde painel sempre no topo, atalhos globais e exclusão do compartilhamento não existem.** Essas três partes estão escritas e compilam, mas nunca rodaram no sistema para o qual foram feitas.
+
+## O que foi provado
+
+Entrada: reunião sintética de 22 s (voz `piper` pt-BR tocada pelo alto-falante), terminando em "quando sai o deploy da API de pagamentos e quem está com o runbook?". Memória: uma nota de reunião anterior com a decisão e as tarefas.
+
+| Etapa | Resultado |
+|---|---|
+| Transcrição ao vivo dentro do app | Falas chegam durante a gravação; ao parar, a nota sai em 4 a 8 s (só a extração) |
+| Sugerir resposta | Achou a pergunta, corrigiu "Homebook" → runbook pelo glossário, respondeu pela memória com fontes |
+| Explicar tela | Leu uma imagem de erro de pipeline e ligou ao que estava sendo dito na reunião |
+| Pergunta de acompanhamento | Respondeu na mesma conversa |
+| Registro na nota | Seção "Ações do copiloto" com as três ações e o recorte anexado |
+
+Resposta sugerida (memória limpa):
+
+> Pergunta: Quando sai o deploy da API de pagamentos e quem está com o runbook?
+> Resposta: O deploy está previsto para quinta, 24/12, conforme combinado na reunião anterior. O runbook e a revisão do rollback ficaram comigo, com entrega até sexta. Quanto à janela de manutenção, ainda preciso confirmar quem aprova.
+> Fontes: `[[Reuniões/2026-12-22 1000 Deploy da API de pagamentos#^s32]]` …
+
+## Latência (pedido → primeiro token no painel)
+
+| Ação | Processo novo a cada ação | Sessão única, acordada no início da gravação |
+|---|---|---|
+| Sugerir resposta | 3.420 ms | **561 a 584 ms** |
+| Explicar tela | 1.641 ms | **653 ms** |
+| Acompanhamento | 475 ms | 489 ms |
+
+Modelo: Haiku 5.5, esforço baixo. O tempo é medido a partir do pedido, que é o que o atalho dispara. Antes disso existe o fechamento da fala: a pergunta só entra na transcrição ~1,8 s depois que a pessoa para de falar. Atalho apertado antes disso responde sem a pergunta.
+
+## Memória durante a gravação
+
+| | Fase 1 | Fase 2 (transcrição ao vivo ligada) |
+|---|---|---|
+| App | 84 MB | 1.027 MB (modelo carregado a reunião inteira) |
+| Agente | — | 232 MB (86 + 146) |
+| Painel (webview) | — | 222 MB |
+| **Total** | **84 MB** | **1.503 MB** |
+
+É o preço das ações ao vivo. Desligar "Transcrever durante a reunião" em Ajustes volta ao comportamento da Fase 1.
+
+## Qualidade: o que observei
+
+- **A resposta varia entre rodadas.** Em uma delas o modelo escreveu "quarta, 24/12" onde a memória dizia quinta. Esforço baixo no Haiku troca precisão por velocidade; subir o esforço ou usar Sonnet 5.6 em "modelo para ações ao vivo" é o ajuste a testar.
+- **Notas parecidas disputam a busca.** Com notas de teste contendo a mesma pergunta "em aberto", a resposta virou "ainda não tenho a data". A busca é BM25 sobre as duas últimas falas dos outros; não prioriza decisões sobre dúvidas.
+- **Voz sintética erra o inglês** ("Azul e DevOps", "Homebook"), o que reproduz o problema de jargão. O glossário corrigiu na resposta e na nota.
+
+## Não verificado
+
+| Item | Estado |
+|---|---|
+| Painel sempre no topo, sem roubar foco | Escrito (`always_on_top`, `focused(false)`). Não testável no GNOME Wayland |
+| Painel fora do compartilhamento de tela | Escrito (`content_protected`). Só tem efeito no Windows |
+| Atalhos globais | Escritos com `tauri-plugin-global-shortcut`. No Wayland o app avisa e não registra |
+| Colisão dos atalhos padrão | Não achei Ctrl+Shift+F7/F8/F9 nas listas de Teams e Zoom; Slack e Meet não confirmados. IntelliJ e Visual Studio usam essas teclas, por isso "sugerir" e "explicar" só ficam registrados durante a gravação |
+| Recorte de tela no Windows | Escrito via `ms-screenclip:` + PowerShell, **sem nunca ter sido executado** |
+| Recorte de tela no Linux | Escrito via portal; exige clicar no seletor do sistema, o que não consigo fazer daqui. O caminho da imagem até a explicação foi testado com um PNG pronto |
+| Painel real | Conferido no navegador com dados de exemplo; a janela nativa não |
+| Voz humana em reunião real | Não. Só voz sintética e leitura de literatura |

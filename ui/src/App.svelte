@@ -3,13 +3,14 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { onMount, tick } from "svelte";
+  import { parts } from "./text";
 
   type Status = { state: string; message: string | null; note: string | null };
   type Item = { kind: string; text: string; owner: string | null; due: string | null; done: boolean; sources: number[] };
   type Line = { id: number; secs: number; speaker: string; text: string };
   type Note = { title: string; date: string; start: string; duration_min: number; summary: string; items: Item[]; lines: Line[] };
   type Meta = { path: string; date: string; start: string; title: string };
-  type Config = { notes_dir: string; model_quality: string; model_live: string; stt_model: string; glossary: string[]; audio_retention_days: number };
+  type Config = { notes_dir: string; model_quality: string; model_live: string; stt_model: string; glossary: string[]; audio_retention_days: number; live_transcription: boolean; hotkey_record: string; hotkey_suggest: string; hotkey_explain: string; panel_hidden_from_share: boolean };
   type Message = { role: "user" | "assistant"; text: string; meta?: string };
 
   const SECTIONS = [
@@ -83,15 +84,6 @@
     busy = false;
   }
 
-  /// Separa negrito e citações `[[nota#^s31]]` do texto do agente, sem usar HTML cru.
-  function parts(text: string) {
-    return text.split(/(\[\[[^\]]+\]\]|\*\*[^*\n]+\*\*)/).map((p) => {
-      const cite = p.match(/^\[\[([^\]#|]+)(?:#\^s(\d+))?/);
-      if (cite) return { cite: { path: `${cite[1]}.md`, block: cite[2] ? Number(cite[2]) : undefined } };
-      return p.startsWith("**") && p.endsWith("**") && p.length > 4 ? { bold: p.slice(2, -2) } : { text: p };
-    });
-  }
-
   async function saveConfig() {
     if (!config) return;
     config.glossary = glossary.split(",").map((s) => s.trim()).filter(Boolean);
@@ -111,6 +103,8 @@
         }
       }),
       listen<number[]>("levels", (e) => (levels = e.payload)),
+      // Citação clicada no painel flutuante.
+      listen<{ path: string; block: number | null }>("open-note", (e) => open(e.payload.path, e.payload.block ?? undefined)),
       listen<{ text: string }>("chat-delta", (e) => {
         const last = chat[chat.length - 1];
         if (busy && last?.role === "assistant") last.text += e.payload.text;
@@ -270,6 +264,11 @@
       <label>Modelo para ações ao vivo (Fase 2)<input bind:value={config.model_live} /></label>
       <label>Modelo de transcrição<input bind:value={config.stt_model} /></label>
       <label>Apagar o áudio bruto depois de (dias)<input type="number" min="0" bind:value={config.audio_retention_days} /></label>
+      <label class="check"><input type="checkbox" bind:checked={config.live_transcription} /> Transcrever durante a reunião (necessário para sugerir resposta e explicar tela)</label>
+      <label class="check"><input type="checkbox" bind:checked={config.panel_hidden_from_share} /> Esconder o painel do compartilhamento de tela (Windows)</label>
+      <label>Atalho: gravar e parar<input bind:value={config.hotkey_record} /></label>
+      <label>Atalho: sugerir resposta<input bind:value={config.hotkey_suggest} /></label>
+      <label>Atalho: explicar área da tela<input bind:value={config.hotkey_explain} /></label>
       <p>
         <button type="button" onclick={() => (config = null)}>Cancelar</button>
         <button class="primary">Salvar</button>

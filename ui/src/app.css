@@ -343,3 +343,59 @@ aside form {
   justify-content: flex-end;
   gap: 8px;
 }
+
+.settings label.check {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.settings label.check input {
+  width: auto;
+}
+
+/* Painel flutuante das ações ao vivo */
+.panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background: var(--panel);
+}
+
+.panel header {
+  padding: 6px 8px;
+  font-size: 12px;
+}
+
+.panel header button {
+  padding: 2px 8px;
+}
+
+.panel .answer {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 10px;
+  font-size: 15px;
+  white-space: pre-line; /* quebras de linha do agente, sem os espaços do template */
+  overflow-wrap: anywhere;
+}
+
+.panel .answer p {
+  margin: 0 0 4px;
+}
+
+.panel .asked,
+.panel .heard {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.panel .error {
+  color: var(--rec);
+}
+
+.panel form {
+  padding: 6px 8px;
+  border-top: 1px solid var(--line);
+}

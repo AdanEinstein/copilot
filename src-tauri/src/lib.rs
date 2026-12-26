@@ -3,9 +3,11 @@
 //! Núcleo fino: orquestra as crates `audio`, `stt` e `store` e fala com o sidecar
 //! do agente. Toda a lógica de agente e os prompts vivem no sidecar.
 
+mod screen;
 mod sidecar;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -16,10 +18,11 @@ use chrono::{DateTime, Datelike, Local};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sidecar::Sidecar;
-use store::{Item, Kind, Line, Note, NoteMeta, Store};
+use store::{Action, Item, Kind, Line, Note, NoteMeta, Store};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Emitter, Manager, RunEvent, Wry};
+use tauri::{AppHandle, Emitter, Listener, Manager, RunEvent, Wry};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tauri_plugin_opener::OpenerExt;
 
 const WEEKDAYS: [&str; 7] = ["segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sábado", "domingo"];
@@ -37,6 +40,14 @@ struct Config {
     /// Nomes, projetos e siglas que a transcrição costuma errar.
     glossary: Vec<String>,
     audio_retention_days: u64,
+    /// Transcreve durante a reunião (necessário para as ações ao vivo). Mantém o
+    /// modelo de transcrição (~1 GB) e o agente na memória enquanto grava.
+    live_transcription: bool,
+    hotkey_record: String,
+    hotkey_suggest: String,
+    hotkey_explain: String,
+    /// Esconde o painel do compartilhamento de tela (funciona no Windows).
+    panel_hidden_from_share: bool,
 }
 
 impl Default for Config {
@@ -48,6 +59,12 @@ impl Default for Config {
             stt_model: stt::DEFAULT_MODEL.into(),
             glossary: vec![],
             audio_retention_days: 7,
+            live_transcription: true,
+            // Ctrl+Alt+letra é AltGr+letra no teclado ABNT2; por isso teclas de função.
+            hotkey_record: "Ctrl+Shift+F7".into(),
+            hotkey_suggest: "Ctrl+Shift+F8".into(),
+            hotkey_explain: "Ctrl+Shift+F9".into(),
+            panel_hidden_from_share: true,
         }
     }
 }
@@ -60,11 +77,36 @@ struct Status {
     note: Option<String>,
 }
 
+/// Transcrição durante a reunião: mais um assinante do barramento de áudio.
+struct Live {
+    segments: Arc<Mutex<Vec<stt::Segment>>>,
+    worker: JoinHandle<Result<()>>,
+}
+
 struct Session {
     capture: Capture,
     dir: PathBuf,
     started: DateTime<Local>,
     writer: JoinHandle<Result<()>>,
+    live: Option<Live>,
+    /// Sugestões e explicações pedidas durante a reunião; vão para a nota.
+    actions: Arc<Mutex<Vec<Action>>>,
+}
+
+/// O que sobra de uma sessão depois de parar a captura.
+struct Recording {
+    dir: PathBuf,
+    started: DateTime<Local>,
+    /// Falas já transcritas ao vivo; `None` se estava desligado ou falhou.
+    segments: Option<Vec<stt::Segment>>,
+    actions: Vec<Action>,
+}
+
+/// Janela de transcrição enviada às ações ao vivo, em segundos.
+const LIVE_WINDOW: f64 = 180.0;
+
+fn speaker(track: Track) -> &'static str {
+    if track == Track::Mic { "Eu" } else { "Outros" }
 }
 
 struct State {
@@ -114,7 +156,19 @@ fn start(app: &AppHandle) -> Result<()> {
     let dir = st.data.join("sessions").join(started.format("%Y%m%d-%H%M%S").to_string());
     std::fs::create_dir_all(&dir)?;
 
+    let cfg = st.cfg.lock().unwrap().clone();
     let bus = Arc::new(Bus::default());
+    let live = cfg.live_transcription.then(|| {
+        let (rx, segments, models, emitter) = (bus.subscribe(), Arc::new(Mutex::new(Vec::new())), st.models.clone(), app.clone());
+        let (out, model) = (segments.clone(), cfg.stt_model.clone());
+        let worker = std::thread::spawn(move || {
+            stt::Transcriber::new(&models, &model)?.run(rx, |s| {
+                let _ = emitter.emit("live-segment", json!({ "secs": s.start as u64, "speaker": speaker(s.track), "text": s.text }));
+                out.lock().unwrap().push(s);
+            })
+        });
+        Live { segments, worker }
+    });
     let (wav_rx, level_rx, out) = (bus.subscribe(), bus.subscribe(), dir.clone());
     let writer = std::thread::spawn(move || audio::record_wav(wav_rx, &out));
     let meter = app.clone();
@@ -137,26 +191,70 @@ fn start(app: &AppHandle) -> Result<()> {
             return Err(e.context("não consegui abrir microfone e áudio do sistema"));
         }
     };
-    *session = Some(Session { capture, dir, started, writer });
+    if live.is_some() {
+        // Mantém o agente vivo e já iniciado durante a reunião: o primeiro token
+        // de uma ação ao vivo não paga a subida do processo.
+        st.sidecar.keep_alive.store(true, Relaxed);
+        let (sidecar, model) = (st.sidecar.clone(), cfg.model_live.clone());
+        std::thread::spawn(move || {
+            if let Err(e) = sidecar.call("live.warm", json!({ "model": model })) {
+                eprintln!("pré-aquecimento do agente falhou: {e:#}");
+            }
+        });
+    }
+    let has_live = live.is_some();
+    *session = Some(Session { capture, dir, started, writer, live, actions: Arc::default() });
     drop(session);
+    if has_live {
+        show_panel(app);
+        register_hotkeys(app, &cfg); // liga os atalhos das ações ao vivo
+    }
     set_status(app, "recording", None, None);
     Ok(())
 }
 
-/// Para a captura e devolve a sessão com os WAV fechados.
-fn finish(app: &AppHandle) -> Result<(PathBuf, DateTime<Local>)> {
-    let Some(s) = app.state::<State>().session.lock().unwrap().take() else { bail!("nenhuma gravação em andamento") };
+/// Para a captura e devolve a gravação com os WAV fechados.
+fn finish(app: &AppHandle) -> Result<Recording> {
+    let st = app.state::<State>();
+    let Some(s) = st.session.lock().unwrap().take() else { bail!("nenhuma gravação em andamento") };
     s.capture.stop();
+    if let Some(panel) = app.get_webview_window("panel") {
+        let _ = panel.close();
+    }
+    register_hotkeys(app, &st.cfg.lock().unwrap().clone()); // desliga os das ações ao vivo
+    st.sidecar.keep_alive.store(false, Relaxed);
+    if st.sidecar.running() {
+        let _ = st.sidecar.call("live.stop", json!({}));
+    }
     s.writer.join().map_err(|_| anyhow!("o gravador de áudio falhou"))??;
-    Ok((s.dir, s.started))
+    // O barramento fechou: a transcrição ao vivo termina as falas pendentes e encerra.
+    let segments = s.live.and_then(|l| match l.worker.join() {
+        Ok(Ok(())) => Some(std::mem::take(&mut *l.segments.lock().unwrap())),
+        Ok(Err(e)) => {
+            eprintln!("transcrição ao vivo falhou, refazendo do áudio gravado: {e:#}");
+            None
+        }
+        Err(_) => None,
+    });
+    let actions = std::mem::take(&mut *s.actions.lock().unwrap());
+    Ok(Recording { dir: s.dir, started: s.started, segments, actions })
 }
 
 fn stop(app: &AppHandle) -> Result<()> {
-    let (dir, started) = finish(app)?;
+    if app.state::<State>().session.lock().unwrap().is_none() {
+        bail!("nenhuma gravação em andamento");
+    }
+    set_status(app, "transcribing", None, None);
     let app = app.clone();
-    std::thread::spawn(move || match process(&app, &dir, started) {
-        Ok((path, warning)) => set_status(&app, "idle", warning, Some(path)),
-        Err(e) => set_status(&app, "error", Some(format!("{e:#}. O áudio ficou em {}", dir.display())), None),
+    std::thread::spawn(move || {
+        let outcome = finish(&app).and_then(|rec| {
+            let dir = rec.dir.clone();
+            process(&app, rec).map_err(|e| e.context(format!("o áudio ficou em {}", dir.display())))
+        });
+        match outcome {
+            Ok((path, warning)) => set_status(&app, "idle", warning, Some(path)),
+            Err(e) => set_status(&app, "error", Some(format!("{e:#}")), None),
+        }
     });
     Ok(())
 }
@@ -178,7 +276,7 @@ fn record_pause(app: AppHandle, paused: bool) -> Cmd<()> {
 
 #[tauri::command(async)]
 fn record_discard(app: AppHandle) -> Cmd<()> {
-    let (dir, _) = finish(&app).map_err(text)?;
+    let dir = finish(&app).map_err(text)?.dir;
     std::fs::remove_dir_all(&dir).map_err(|e| format!("apagando {}: {e}", dir.display()))?;
     set_status(&app, "idle", Some("Gravação descartada.".into()), None);
     Ok(())
@@ -198,21 +296,28 @@ unsafe extern "C" {
 
 /// Transcreve, salva a nota só com a transcrição e depois tenta a extração.
 /// Devolve o caminho da nota e, se a extração falhou, o aviso.
-fn process(app: &AppHandle, dir: &Path, started: DateTime<Local>) -> Result<(String, Option<String>)> {
+fn process(app: &AppHandle, rec: Recording) -> Result<(String, Option<String>)> {
     let st = app.state::<State>();
     let cfg = st.cfg.lock().unwrap().clone();
+    let (dir, started) = (&rec.dir, rec.started);
     set_status(app, "transcribing", None, None);
 
-    let (mut segments, mut secs) = (Vec::new(), 0f64);
-    {
-        // O modelo (~1 GB) só fica na memória durante a transcrição.
-        let transcriber = stt::Transcriber::new(&st.models, &cfg.stt_model)?;
-        for track in Track::ALL {
-            let chunks: Vec<_> = audio::read_wav(&dir.join(track.file()), track)?.collect();
-            secs = secs.max(chunks.iter().map(|c| c.samples.len()).sum::<usize>() as f64 / RATE as f64);
-            transcriber.run(chunks, |s| segments.push(s))?;
+    // Duração pelo tamanho do WAV (16 kHz, 16 bits, mono; 44 bytes de cabeçalho).
+    let secs = std::fs::metadata(dir.join(Track::Mic.file())).map_or(0, |m| m.len().saturating_sub(44)) as f64 / (RATE as f64 * 2.0);
+    let segments = match rec.segments {
+        // Com a transcrição ao vivo ligada o trabalho já foi feito durante a reunião.
+        Some(segments) => segments,
+        None => {
+            // O modelo (~1 GB) só fica na memória durante a transcrição.
+            let transcriber = stt::Transcriber::new(&st.models, &cfg.stt_model)?;
+            let mut segments = Vec::new();
+            for track in Track::ALL {
+                let chunks: Vec<_> = audio::read_wav(&dir.join(track.file()), track)?.collect();
+                transcriber.run(chunks, |s| segments.push(s))?;
+            }
+            segments
         }
-    }
+    };
     // A glibc segura a memória que o modelo liberou (medido: +180 MB em repouso
     // depois de uma reunião). Devolve ao sistema.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -222,16 +327,28 @@ fn process(app: &AppHandle, dir: &Path, started: DateTime<Local>) -> Result<(Str
     let lines: Vec<Line> = stt::merge(segments)
         .into_iter()
         .enumerate()
-        .map(|(i, s)| Line { id: i as u32 + 1, secs: s.start as u64, speaker: if s.track == Track::Mic { "Eu" } else { "Outros" }.into(), text: s.text })
+        .map(|(i, s)| Line { id: i as u32 + 1, secs: s.start as u64, speaker: speaker(s.track).into(), text: s.text })
         .collect();
     if lines.is_empty() {
         bail!("nenhuma fala detectada na gravação");
+    }
+    // Recortes de tela saem da pasta da sessão e vão para junto das notas.
+    let mut actions = rec.actions;
+    for (n, action) in actions.iter_mut().enumerate() {
+        if let Some(shot) = action.image.take() {
+            let rel = format!("Reuniões/anexos/{}-{}.png", started.format("%Y%m%d-%H%M%S"), n + 1);
+            let dest = Path::new(&cfg.notes_dir).join(&rel);
+            std::fs::create_dir_all(dest.parent().unwrap())?;
+            std::fs::copy(&shot, &dest).with_context(|| format!("copiando o recorte {shot}"))?;
+            action.image = Some(rel);
+        }
     }
     let mut note = Note {
         title: format!("Reunião de {}", started.format("%d-%m-%Y %Hh%M")),
         date: started.format("%Y-%m-%d").to_string(),
         start: started.format("%H:%M").to_string(),
         duration_min: (secs / 60.0).ceil() as u32,
+        actions,
         lines,
         ..Default::default()
     };
@@ -344,6 +461,86 @@ fn note_open(app: AppHandle, path: String, obsidian: bool) -> Cmd<()> {
     }
 }
 
+// ---------- ações ao vivo ----------
+
+/// Últimos `LIVE_WINDOW` segundos de fala (já sem eco) e o instante atual da reunião.
+fn live_window(st: &State) -> Result<(Vec<Value>, u64)> {
+    let session = st.session.lock().unwrap();
+    let live = session.as_ref().context("as ações ao vivo só funcionam durante uma gravação")?.live.as_ref();
+    let segments = live.context("a transcrição ao vivo está desligada nos Ajustes")?.segments.lock().unwrap().clone();
+    let merged = stt::merge(segments);
+    // O "agora" é o fim da última fala: o relógio das falas para durante as pausas.
+    let now = merged.last().map_or(0.0, |s| s.end);
+    let lines = merged.iter().filter(|s| s.end > now - LIVE_WINDOW).map(|s| json!({ "secs": s.start as u64, "speaker": speaker(s.track), "text": s.text })).collect();
+    Ok((lines, now as u64))
+}
+
+/// Sugerir resposta (`image: None`) ou explicar um recorte de tela. A resposta chega
+/// em streaming pelo evento `live-delta` e fica registrada para a nota da reunião.
+fn live_action(app: &AppHandle, image: Option<PathBuf>) -> Result<Value> {
+    let st = app.state::<State>();
+    let cfg = st.cfg.lock().unwrap().clone();
+    let (window, now) = live_window(&st)?;
+    let kind = if image.is_some() { "Explicar tela" } else { "Sugerir resposta" };
+    let _ = app.emit("live-start", json!({ "kind": kind }));
+    let reply = match &image {
+        None => {
+            if window.is_empty() {
+                bail!("ainda não há fala transcrita nesta reunião");
+            }
+            // A pergunta está nas últimas falas dos outros: é com elas que a memória é consultada.
+            let asked: Vec<&str> = window.iter().rev().filter(|l| l["speaker"] == "Outros").take(2).filter_map(|l| l["text"].as_str()).collect();
+            let hits = st.store.lock().unwrap().search(&asked.join(" "), 8)?;
+            st.sidecar.call("live.suggest", json!({ "window": window, "hits": hits, "glossary": cfg.glossary, "model": cfg.model_live }))?
+        }
+        Some(path) => st.sidecar.call("live.explain", json!({ "image": path, "window": window, "glossary": cfg.glossary, "model": cfg.model_live }))?,
+    };
+    if let Some(session) = st.session.lock().unwrap().as_ref() {
+        let image = image.map(|p| p.to_string_lossy().into_owned());
+        session.actions.lock().unwrap().push(Action { secs: now, kind: kind.into(), text: reply["text"].as_str().unwrap_or_default().into(), image });
+    }
+    Ok(reply)
+}
+
+/// Roda uma ação ao vivo avisando o painel do começo, do fim e de erro.
+fn live_run(app: &AppHandle, action: impl FnOnce() -> Result<Value>) -> Cmd<Value> {
+    show_panel(app);
+    let out = action().map_err(text);
+    let _ = app.emit("live-done", json!({ "error": out.as_ref().err() }));
+    out
+}
+
+#[tauri::command(async)]
+fn live_suggest(app: AppHandle) -> Cmd<Value> {
+    live_run(&app, || live_action(&app, None))
+}
+
+#[tauri::command(async)]
+fn live_explain(app: AppHandle) -> Cmd<Value> {
+    live_run(&app, || {
+        let dir = app.state::<State>().session.lock().unwrap().as_ref().map(|s| s.dir.clone()).context("as ações ao vivo só funcionam durante uma gravação")?;
+        let shot = dir.join(format!("recorte-{}.png", Local::now().format("%H%M%S")));
+        screen::capture_region(&shot)?;
+        live_action(&app, Some(shot))
+    })
+}
+
+/// Pergunta de acompanhamento sobre a última ação; entra no mesmo registro da nota.
+#[tauri::command(async)]
+fn live_followup(app: AppHandle, text: String) -> Cmd<Value> {
+    live_run(&app, || {
+        let st = app.state::<State>();
+        let _ = app.emit("live-start", json!({ "kind": "Acompanhamento", "question": text }));
+        let reply = st.sidecar.call("live.followup", json!({ "text": text }))?;
+        if let Some(session) = st.session.lock().unwrap().as_ref() {
+            if let Some(last) = session.actions.lock().unwrap().last_mut() {
+                last.text += &format!("\n\nPergunta: {text}\n{}", reply["text"].as_str().unwrap_or_default());
+            }
+        }
+        Ok(reply)
+    })
+}
+
 // ---------- chat ----------
 
 #[tauri::command(async)]
@@ -366,6 +563,10 @@ fn on_sidecar(app: &AppHandle, method: &str, params: Value) -> Result<Value> {
     Ok(match method {
         "chat.delta" => {
             app.emit("chat-delta", params)?;
+            Value::Null
+        }
+        "live.delta" => {
+            app.emit("live-delta", params)?;
             Value::Null
         }
         "store.search" => {
@@ -403,8 +604,11 @@ fn config_set(app: AppHandle, config: Config) -> Cmd<()> {
     let store = Store::open(Path::new(&config.notes_dir), &st.data.join("index.sqlite")).map_err(text)?;
     std::fs::write(&st.config_file, serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     *st.store.lock().unwrap() = store;
-    *st.cfg.lock().unwrap() = config;
-    Ok(())
+    *st.cfg.lock().unwrap() = config.clone();
+    match register_hotkeys(&app, &config) {
+        problems if problems.is_empty() => Ok(()),
+        problems => Err(format!("Ajustes salvos, mas: {}", problems.join("; "))),
+    }
 }
 
 // ---------- inicialização ----------
@@ -422,6 +626,81 @@ fn show_window(app: &AppHandle) {
             }
         }
     }
+}
+
+/// Painel pequeno das ações ao vivo: sempre no topo, sem roubar o foco ao aparecer
+/// e, onde o sistema permite, fora do compartilhamento de tela.
+fn show_panel(app: &AppHandle) {
+    if let Some(panel) = app.get_webview_window("panel") {
+        let _ = panel.show();
+        return;
+    }
+    let hidden = app.state::<State>().cfg.lock().unwrap().panel_hidden_from_share;
+    let built = tauri::WebviewWindowBuilder::new(app, "panel", tauri::WebviewUrl::App("index.html#panel".into()))
+        .title("Copilot — ao vivo")
+        .inner_size(440.0, 340.0)
+        .always_on_top(true)
+        .focused(false)
+        .skip_taskbar(true)
+        .content_protected(hidden)
+        .build();
+    if let Err(e) = built {
+        eprintln!("não consegui abrir o painel: {e}");
+    }
+}
+
+/// Abre a nota citada na janela principal.
+#[tauri::command(async)]
+fn focus_note(app: AppHandle, path: String, block: Option<u32>) {
+    show_window(&app);
+    let _ = app.emit("open-note", json!({ "path": path, "block": block }));
+}
+
+/// Ações disparadas por atalho global ou pela bandeja. Sempre em outra thread:
+/// criar janela ou esperar o agente dentro do laço de eventos trava o app.
+fn act(app: &AppHandle, what: &'static str) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let failed = match what {
+            "record" if app.state::<State>().session.lock().unwrap().is_some() => stop(&app).map_err(text).err(),
+            "record" => start(&app).map_err(text).err(),
+            "suggest" => live_suggest(app.clone()).err(),
+            "explain" => live_explain(app.clone()).err(),
+            _ => None,
+        };
+        // Erro de ação ao vivo já foi para o painel; o de gravação vai para o status.
+        if let (Some(e), "record") = (failed, what) {
+            set_status(&app, "error", Some(e), None);
+        }
+    });
+}
+
+/// (Re)registra os atalhos globais. Devolve os problemas, em texto, para mostrar ao usuário.
+/// Os atalhos das ações ao vivo só existem enquanto grava: fora da reunião eles não
+/// roubam teclas de outros programas (Ctrl+Shift+F8/F9 são usados por IDEs).
+fn register_hotkeys(app: &AppHandle, cfg: &Config) -> Vec<String> {
+    let recording = app.state::<State>().session.lock().unwrap().is_some();
+    // O plugin só enxerga X11; num Wayland ele registraria atalhos que nunca disparam.
+    if cfg!(target_os = "linux") && std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s == "wayland") {
+        return vec!["atalhos globais não funcionam no Wayland; use a bandeja ou os botões do painel".into()];
+    }
+    let shortcuts = app.global_shortcut();
+    let _ = shortcuts.unregister_all();
+    let mut problems = Vec::new();
+    for (keys, what) in [(&cfg.hotkey_record, "record"), (&cfg.hotkey_suggest, "suggest"), (&cfg.hotkey_explain, "explain")] {
+        if keys.trim().is_empty() || (what != "record" && !recording) {
+            continue;
+        }
+        let bound = shortcuts.on_shortcut(keys.as_str(), move |app, _, event| {
+            if event.state == ShortcutState::Pressed {
+                act(app, what);
+            }
+        });
+        if let Err(e) = bound {
+            problems.push(format!("atalho {keys} não registrado ({e})"));
+        }
+    }
+    problems
 }
 
 /// Apaga o áudio bruto das sessões mais antigas que o prazo de retenção.
@@ -447,6 +726,9 @@ fn setup(app: &AppHandle) -> Result<()> {
     if let Ok(dir) = std::env::var("COPILOT_NOTES_DIR") {
         cfg.notes_dir = dir;
     }
+    if let Ok(terms) = std::env::var("COPILOT_GLOSSARY") {
+        cfg.glossary = terms.split(',').map(|t| t.trim().to_string()).collect();
+    }
     if cfg.notes_dir.is_empty() {
         cfg.notes_dir = app.path().document_dir()?.join("Copilot").to_string_lossy().into_owned();
     }
@@ -455,19 +737,18 @@ fn setup(app: &AppHandle) -> Result<()> {
     purge_old_audio(&data.join("sessions"), cfg.audio_retention_days);
 
     let toggle = MenuItem::with_id(app, "toggle", "Gravar", true, None::<&str>)?;
+    let suggest = MenuItem::with_id(app, "suggest", "Sugerir resposta", true, None::<&str>)?;
+    let explain = MenuItem::with_id(app, "explain", "Explicar área da tela", true, None::<&str>)?;
     let open = MenuItem::with_id(app, "open", "Abrir janela", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Sair", true, None::<&str>)?;
-    let mut tray = TrayIconBuilder::with_id("main").menu(&Menu::with_items(app, &[&toggle, &open, &quit])?).tooltip("Copilot");
+    let mut tray = TrayIconBuilder::with_id("main").menu(&Menu::with_items(app, &[&toggle, &suggest, &explain, &open, &quit])?).tooltip("Copilot");
     if let Some(icon) = app.default_window_icon() {
         tray = tray.icon(icon.clone());
     }
     tray.on_menu_event(|app, event| match event.id.as_ref() {
-        "toggle" => {
-            let recording = app.state::<State>().session.lock().unwrap().is_some();
-            if let Err(e) = if recording { stop(app) } else { start(app) } {
-                set_status(app, "error", Some(format!("{e:#}")), None);
-            }
-        }
+        "toggle" => act(app, "record"),
+        "suggest" => act(app, "suggest"),
+        "explain" => act(app, "explain"),
         "open" => show_window(app),
         "quit" => app.exit(0),
         _ => {}
@@ -487,6 +768,14 @@ fn setup(app: &AppHandle) -> Result<()> {
         sidecar,
         toggle,
     });
+
+    if !(cfg!(target_os = "linux") && std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s == "wayland")) {
+        app.plugin(tauri_plugin_global_shortcut::Builder::new().build())?;
+    }
+    let hotkeys = app.state::<State>().cfg.lock().unwrap().clone();
+    for problem in register_hotkeys(app, &hotkeys) {
+        eprintln!("{problem}");
+    }
 
     // `--hidden`: inicia só na bandeja (para iniciar junto com o sistema).
     if !std::env::args().any(|a| a == "--hidden") {
@@ -509,11 +798,63 @@ fn selftest_ui(text: String) {
 /// Uso: COPILOT_SELFTEST=30 COPILOT_SELFTEST_ASK="o que foi dito?" copilot
 fn selftest(app: &AppHandle, secs: u64) {
     let run = || -> Result<()> {
+        // COPILOT_SELFTEST_REEXTRACT=<nota>: só refaz a extração de uma nota existente.
+        if let Ok(path) = std::env::var("COPILOT_SELFTEST_REEXTRACT") {
+            let renamed = note_reextract(app.clone(), path.clone()).map_err(|e| anyhow!(e))?;
+            let note = load_note(&app.state::<State>(), &renamed)?;
+            println!("SELFTEST reextração: {path} → {renamed} · resumo com {} caracteres · {} itens", note.summary.chars().count(), note.items.len());
+            return Ok(());
+        }
         start(app)?;
         println!("SELFTEST gravando {secs} s");
-        std::thread::sleep(Duration::from_secs(secs));
+        let dir = app.state::<State>().session.lock().unwrap().as_ref().map(|s| s.dir.clone()).context("sem sessão")?;
+        // COPILOT_SELFTEST_PAUSE=n: pausa n segundos no meio. A pausa não pode entrar no WAV.
+        let pause: u64 = std::env::var("COPILOT_SELFTEST_PAUSE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        std::thread::sleep(Duration::from_secs(secs / 2));
+        if pause > 0 {
+            record_pause(app.clone(), true).map_err(|e| anyhow!(e))?;
+            std::thread::sleep(Duration::from_secs(pause));
+            record_pause(app.clone(), false).map_err(|e| anyhow!(e))?;
+        }
+        std::thread::sleep(Duration::from_secs(secs - secs / 2));
+        // COPILOT_SELFTEST_SUGGEST=1 e COPILOT_SELFTEST_IMAGE=<png>: ações ao vivo, medindo
+        // o tempo entre o pedido (o que o atalho dispara) e o primeiro token no painel.
+        let timed = |name: &str, action: &dyn Fn() -> Cmd<Value>| -> Result<()> {
+            let first = Arc::new(Mutex::new(None));
+            let (seen, asked) = (first.clone(), Instant::now());
+            let listener = app.listen_any("live-delta", move |_| {
+                seen.lock().unwrap().get_or_insert_with(Instant::now);
+            });
+            let reply = action().map_err(|e| anyhow!(e));
+            app.unlisten(listener);
+            let ttft = first.lock().unwrap().map(|t: Instant| t.duration_since(asked).as_millis());
+            let reply = reply?;
+            println!("SELFTEST {name} · pedido → primeiro token {ttft:?} ms · total {} ms\n{}\n", asked.elapsed().as_millis(), reply["text"].as_str().unwrap_or(""));
+            Ok(())
+        };
+        if std::env::var("COPILOT_SELFTEST_SUGGEST").is_ok() {
+            timed("sugerir resposta", &|| live_suggest(app.clone()))?;
+        }
+        if let Ok(image) = std::env::var("COPILOT_SELFTEST_IMAGE") {
+            timed("explicar tela", &|| live_run(app, || live_action(app, Some(PathBuf::from(&image)))))?;
+            timed("acompanhamento", &|| live_followup(app.clone(), "O que eu deveria perguntar sobre isso?".into()))?;
+        }
+        // COPILOT_SELFTEST_DISCARD=1: descarta em vez de gerar a nota.
+        if std::env::var("COPILOT_SELFTEST_DISCARD").is_ok() {
+            record_discard(app.clone()).map_err(|e| anyhow!(e))?;
+            let status = app.state::<State>().status.lock().unwrap().clone();
+            println!("SELFTEST descarte: pasta existe = {} · estado {} · {:?}", dir.exists(), status.state, status.message);
+            if dir.exists() {
+                bail!("o áudio descartado continua em disco");
+            }
+            return Ok(());
+        }
         let began = Instant::now();
         stop(app)?;
+        for track in Track::ALL {
+            let samples: usize = audio::read_wav(&dir.join(track.file()), track)?.map(|c| c.samples.len()).sum();
+            println!("SELFTEST {} {:.2} s (gravação pedida: {secs} s, pausa: {pause} s)", track.file(), samples as f64 / RATE as f64);
+        }
         let status = loop {
             std::thread::sleep(Duration::from_millis(300));
             let s = app.state::<State>().status.lock().unwrap().clone();
@@ -567,6 +908,10 @@ pub fn run() {
             chat_interrupt,
             config_get,
             config_set,
+            live_suggest,
+            live_explain,
+            live_followup,
+            focus_note,
             selftest_ui
         ])
         .build(tauri::generate_context!())

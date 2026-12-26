@@ -38,7 +38,7 @@ mockIPC(
       case "note_get":
         return note;
       case "config_get":
-        return { notes_dir: "~/Documentos/Copilot", model_quality: "claude-opus-5-6", model_live: "claude-haiku-5-5", stt_model: "parakeet", glossary: ["Azure DevOps", "runbook"], audio_retention_days: 7 };
+        return { notes_dir: "~/Documentos/Copilot", model_quality: "claude-opus-5-6", model_live: "claude-haiku-5-5", stt_model: "parakeet", glossary: ["Azure DevOps", "runbook"], audio_retention_days: 7, live_transcription: true, hotkey_record: "Ctrl+Shift+F7", hotkey_suggest: "Ctrl+Shift+F8", hotkey_explain: "Ctrl+Shift+F9", panel_hidden_from_share: true };
       case "record_start":
         meter = window.setInterval(() => emit("levels", [Math.random() * 0.1, Math.random() * 0.1]), 150);
         return status("recording");
@@ -54,6 +54,17 @@ mockIPC(
         await status("extracting");
         await wait(1200);
         return status("idle", path);
+      case "live_suggest":
+      case "live_explain":
+      case "live_followup": {
+        await emit("live-start", { kind: cmd === "live_explain" ? "Explicar tela" : "Sugerir resposta" });
+        const text = `Pergunta: quando sai o deploy da API de pagamentos?\nResposta: Sai na **quinta**; eu fico com o runbook até sexta.\nFontes: ${cite(33)} ${cite(32)}`;
+        for (const word of text.split(/(?<= )/)) {
+          await wait(30);
+          await emit("live-delta", { text: word });
+        }
+        return emit("live-done", { error: null });
+      }
       case "chat_send": {
         const text = `O deploy passou para **quinta** ${cite(33)}. Você ficou de atualizar o runbook até sexta ${cite(32)}.`;
         for (const word of text.split(/(?<= )/)) {

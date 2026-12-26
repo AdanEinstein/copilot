@@ -68,6 +68,17 @@ pub struct Line {
     pub text: String,
 }
 
+/// O que o copiloto fez durante a reunião (sugerir resposta, explicar tela).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Action {
+    pub secs: u64,
+    pub kind: String,
+    pub text: String,
+    /// Recorte de tela, relativo à pasta das notas.
+    #[serde(default)]
+    pub image: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Note {
     pub title: String,
@@ -78,6 +89,8 @@ pub struct Note {
     pub duration_min: u32,
     pub summary: String,
     pub items: Vec<Item>,
+    #[serde(default)]
+    pub actions: Vec<Action>,
     pub lines: Vec<Line>,
 }
 
@@ -127,6 +140,16 @@ impl Note {
                 md += "\n";
             }
         }
+        if !self.actions.is_empty() {
+            md += "\n## Ações do copiloto\n";
+            for a in &self.actions {
+                // `\#` no começo da linha: texto do modelo não pode abrir uma seção da nota.
+                md += &format!("\n### [{}] {}\n{}\n", clock(a.secs), a.kind, a.text.trim().replace("\n#", "\n\\#"));
+                if let Some(image) = &a.image {
+                    md += &format!("![[{image}]]\n");
+                }
+            }
+        }
         md += "\n## Transcrição\n";
         for l in &self.lines {
             // Linha em branco entre falas: no Obsidian cada id de bloco precisa do seu parágrafo.
@@ -159,6 +182,15 @@ impl Note {
             } else if section == "Resumo" {
                 note.summary += line;
                 note.summary += "\n";
+            } else if section == "Ações do copiloto" {
+                if let Some((time, kind)) = line.strip_prefix("### [").and_then(|h| h.split_once("] ")) {
+                    note.actions.push(Action { secs: parse_clock(time).unwrap_or(0), kind: kind.trim().into(), text: String::new(), image: None });
+                } else if let Some(action) = note.actions.last_mut() {
+                    match line.strip_prefix("![[").and_then(|l| l.strip_suffix("]]")) {
+                        Some(image) => action.image = Some(image.into()),
+                        None => action.text += &format!("{}\n", line.strip_prefix('\\').filter(|l| l.starts_with('#')).unwrap_or(line)),
+                    }
+                }
             } else if section == "Transcrição" {
                 note.lines.extend(parse_line(line));
             } else if let Some(kind) = Kind::ALL.into_iter().find(|k| k.heading() == section) {
@@ -166,8 +198,13 @@ impl Note {
             }
         }
         note.summary = note.summary.trim().into();
+        note.actions.iter_mut().for_each(|a| a.text = a.text.trim().into());
         Some(note)
     }
+}
+
+fn parse_clock(time: &str) -> Option<u64> {
+    time.split(':').try_fold(0, |secs, part| Some(secs * 60 + part.parse::<u64>().ok()?))
 }
 
 /// `**[00:12:04] Outros:** texto ^s31`
@@ -175,11 +212,7 @@ fn parse_line(line: &str) -> Option<Line> {
     let (time, rest) = line.strip_prefix("**[")?.split_once("] ")?;
     let (speaker, rest) = rest.split_once(":** ")?;
     let (text, id) = rest.rsplit_once(" ^s")?;
-    let mut secs = 0;
-    for part in time.split(':') {
-        secs = secs * 60 + part.parse::<u64>().ok()?;
-    }
-    Some(Line { id: id.trim().parse().ok()?, secs, speaker: speaker.into(), text: text.into() })
+    Some(Line { id: id.trim().parse().ok()?, secs: parse_clock(time)?, speaker: speaker.into(), text: text.into() })
 }
 
 /// `- [ ] texto — @Dono 📅 2026-12-30 ([[#^s35|00:14:10]])`
@@ -289,6 +322,9 @@ impl Store {
             block.execute(params![path, "", "summary", note.summary])?;
             for l in &note.lines {
                 block.execute(params![path, format!("s{}", l.id), "speech", format!("{}: {}", l.speaker, l.text)])?;
+            }
+            for a in &note.actions {
+                block.execute(params![path, "", "action", format!("{}: {}", a.kind, a.text)])?;
             }
             for i in &note.items {
                 let first = i.sources.first().map(|s| format!("s{s}")).unwrap_or_default();
@@ -460,6 +496,12 @@ mod tests {
                 },
                 Item { kind: Kind::Question, text: "Quem aprova a janela de manutenção?".into(), owner: None, due: None, done: false, sources: vec![31] },
             ],
+            actions: vec![Action {
+                secs: 730,
+                kind: "Sugerir resposta".into(),
+                text: "Pergunta: quando sai o deploy?\nResposta: Na quinta.\n# não é título".into(),
+                image: Some("Reuniões/anexos/tela.png".into()),
+            }],
             lines: vec![
                 Line { id: 31, secs: 724, speaker: "Outros".into(), text: "a gente move o deploy pra quinta então".into() },
                 Line { id: 35, secs: 850, speaker: "Eu".into(), text: "eu atualizo o runbook até segunda, sem exceção".into() },

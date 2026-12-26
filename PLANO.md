@@ -2,6 +2,15 @@
 
 Status: **aprovado em 2026-12-25; Fase 1 implementada**. Resultados em [docs/MEDICOES.md](docs/MEDICOES.md).
 
+**Fase 2 iniciada em 2026-12-25**, antes da validação no Windows: transcrição ao vivo, painel, atalhos, "sugerir resposta" e "explicar tela" estão implementados e medidos no Linux. Painel sempre no topo, atalhos globais, exclusão do compartilhamento e recorte de tela no Windows estão escritos e não testados. Detalhes no fim de [docs/MEDICOES.md](docs/MEDICOES.md).
+
+Decisões da Fase 2:
+
+- **Uma sessão do agente por reunião**, acordada no início da gravação, em vez de um processo por ação: primeiro token caiu de 3,4 s para 0,6 s.
+- **Recorte de tela pelo seletor nativo** de cada sistema (portal no Linux, `screencapture` no macOS, `ms-screenclip:` no Windows), sem sobreposição própria.
+- **Atalhos das ações ao vivo só durante a gravação**, para não roubar teclas de IDE fora das reuniões.
+- **Ao parar, a nota reaproveita a transcrição ao vivo** em vez de transcrever de novo.
+
 Desvios em relação ao texto abaixo, decididos durante a implementação:
 
 - **Sem `rubato`**: o resample para 16 kHz é um FIR + interpolação linear de ~40 linhas na crate `audio`, com teste. Uma dependência (e três transitivas) a menos.
