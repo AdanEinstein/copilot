@@ -52,19 +52,27 @@ fn ask(app: &AppHandle, mut payload: Value) -> Result<Value> {
     st.asks.lock().unwrap().insert(id, (payload.clone(), tx));
     crate::show_window(app);
     let _ = app.emit("ask", payload); // janela recém-criada busca as pendentes em `asks_pending`
-    let answer = rx.recv_timeout(ASK_TIMEOUT).unwrap_or(Value::Bool(false)); // sem resposta = não
+    if let Ok(answer) = rx.recv_timeout(ASK_TIMEOUT) {
+        return Ok(answer);
+    }
     st.asks.lock().unwrap().remove(&id);
-    Ok(answer)
+    // A resposta pode ter chegado entre o estouro e a remoção: `reply` já a deu como aceita.
+    Ok(rx.try_recv().unwrap_or_else(|_| {
+        let _ = app.emit("ask-expired", json!({ "id": id }));
+        Value::Bool(false) // sem resposta = não
+    }))
 }
 
 pub fn pending(app: &AppHandle) -> Vec<Value> {
     app.state::<State>().asks.lock().unwrap().values().map(|(payload, _)| payload.clone()).collect()
 }
 
-pub fn reply(app: &AppHandle, id: u64, value: Value) {
-    if let Some((_, tx)) = app.state::<State>().asks.lock().unwrap().get(&id) {
-        let _ = tx.send(value);
-    }
+/// Entrega a resposta do usuário. `false` se a pergunta já não existe (expirou ou foi respondida).
+pub fn reply(app: &AppHandle, id: u64, value: Value) -> bool {
+    // O envio acontece com a trava na mão: quem remove a pergunta depois encontra a resposta no canal.
+    let st = app.state::<State>();
+    let mut asks = st.asks.lock().unwrap();
+    asks.remove(&id).is_some_and(|(_, tx)| tx.send(value).is_ok())
 }
 
 // ---------- configuração com confirmação e desfazer ----------
