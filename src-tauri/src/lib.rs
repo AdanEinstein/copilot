@@ -233,9 +233,28 @@ fn conclude(app: &AppHandle, state: &'static str, message: Option<String>, note:
 
 /// Fim de um pipeline: nota pronta (com ou sem aviso) ou erro.
 fn conclude_note(app: &AppHandle, outcome: Result<(String, Option<String>)>) {
-    match outcome {
-        Ok((path, warning)) => conclude(app, "idle", warning, Some(path)),
-        Err(e) => conclude(app, "error", Some(format!("{e:#}")), None),
+    let body = match outcome {
+        Ok((path, warning)) => {
+            conclude(app, "idle", warning, Some(path));
+            "Nota pronta.".to_owned()
+        }
+        Err(e) => {
+            conclude(app, "error", Some(format!("{e:#}")), None);
+            format!("A nota falhou: {e:#}")
+        }
+    };
+    notify_if_closed(app, &body);
+}
+
+fn notify(app: &AppHandle, title: &str, body: &str) {
+    use tauri_plugin_notification::NotificationExt;
+    let _ = app.notification().builder().title(title).body(body).show();
+}
+
+/// Com a janela aberta o status já mostra; só na bandeja, ninguém ficaria sabendo.
+fn notify_if_closed(app: &AppHandle, body: &str) {
+    if app.get_webview_window("main").is_none() {
+        notify(app, "Copilot", body);
     }
 }
 
@@ -345,6 +364,11 @@ fn watch_audio(app: &AppHandle, live: bool, errors: &AtomicU64, writer_dead: &At
     } else {
         "O áudio parou de ser gravado em disco (disco cheio?). A transcrição ao vivo está desligada: o que for dito daqui em diante não será guardado."
     };
+    // Notifica com ou sem janela: durante a reunião ninguém está olhando para o app.
+    let warn = |message: &str| {
+        notice(app, message.into());
+        notify(app, "Copilot — gravação", message);
+    };
     let (mut disk_warned, mut capture_warned) = (false, false);
     loop {
         std::thread::sleep(Duration::from_secs(2));
@@ -353,11 +377,11 @@ fn watch_audio(app: &AppHandle, live: bool, errors: &AtomicU64, writer_dead: &At
         }
         if !disk_warned && writer_dead.load(Relaxed) {
             disk_warned = true;
-            notice(app, disk.into());
+            warn(disk);
         }
         if !capture_warned && errors.load(Relaxed) > 0 {
             capture_warned = true;
-            notice(app, "Problema na captura de áudio (dispositivo desconectado?). Confira o microfone e a saída de som.".into());
+            warn("Problema na captura de áudio (dispositivo desconectado?). Confira o microfone e a saída de som.");
         }
     }
 }
@@ -1141,6 +1165,9 @@ fn act(app: &AppHandle, what: &'static str) {
         };
         // Erro de ação ao vivo já foi para o painel; o de gravação vai para o status.
         if let (Some(e), "record") = (failed, what) {
+            // Com uma gravação aberta, o que falhou foi parar, não começar.
+            let recording = app.state::<State>().session.lock().unwrap().is_some();
+            notify_if_closed(&app, &if recording { e.clone() } else { format!("Gravação não começou: {e}") });
             notice(&app, e);
         }
     });
