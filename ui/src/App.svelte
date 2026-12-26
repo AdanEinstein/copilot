@@ -38,6 +38,7 @@
   let levels = $state([0, 0]);
   let elapsed = $state(0);
   let notes = $state<Meta[]>([]);
+  let unreadable = $state(false); // a pasta das notas não abriu: diferente de vazia
   let current = $state<{ path: string; note: Note } | null>(null);
   let highlight = $state<number | null>(null);
   let chat = $state<Message[]>([]);
@@ -82,7 +83,9 @@
   }
 
   async function refresh() {
-    notes = (await run<Meta[]>("notes_list")) ?? [];
+    const list = await run<Meta[]>("notes_list");
+    unreadable = !list;
+    notes = list ?? [];
   }
 
   /// Gravações que ficaram sem nota. Núcleo antigo não tem o comando: trata como nenhuma.
@@ -305,7 +308,7 @@
         {n.title}
       </button>
     {:else}
-      <p class="empty">Nenhuma nota ainda. Grave uma reunião para começar.</p>
+      <p class="empty">{unreadable ? "Não consegui ler a pasta das notas. Confira o caminho em Ajustes." : "Nenhuma nota ainda. Grave uma reunião para começar."}</p>
     {/each}
     {#if pending.length}
       <h2>Gravações sem nota</h2>
