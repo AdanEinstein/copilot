@@ -271,6 +271,10 @@ li.done {
   scroll-margin: 80px;
 }
 
+.line.agent {
+  white-space: pre-line; /* quebras de linha do agente, sem os espaços do template */
+}
+
 .line.hit {
   background: var(--hit);
 }

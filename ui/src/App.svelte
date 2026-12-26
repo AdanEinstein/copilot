@@ -8,7 +8,9 @@
   type Status = { state: string; message: string | null; note: string | null; elapsed_secs?: number };
   type Item = { kind: string; text: string; owner: string | null; due: string | null; done: boolean; sources: number[] };
   type Line = { id: number; secs: number; speaker: string; text: string };
-  type Note = { title: string; date: string; start: string; duration_min: number; summary: string; items: Item[]; lines: Line[] };
+  type Action = { secs: number; kind: string; text: string; image: string | null };
+  type Screen = { secs: number; text: string };
+  type Note = { title: string; date: string; start: string; duration_min: number; summary: string; items: Item[]; lines: Line[]; actions?: Action[]; screens?: Screen[] };
   type Meta = { path: string; date: string; start: string; title: string };
   type Config = { notes_dir: string; model_quality: string; model_live: string; stt_model: string; glossary: string[]; audio_retention_days: number; live_transcription: boolean; hotkey_record: string; hotkey_suggest: string; hotkey_explain: string; panel_hidden_from_share: boolean; screen_context: boolean; screen_interval_secs: number; connectors: unknown[]; claude_connectors: boolean; trusted_tools: string[]; onboarded: boolean };
   /// Pergunta do agente que só o usuário responde: confirmação ou campo seguro.
@@ -221,6 +223,16 @@
 
 <svelte:window onkeydown={escape} />
 
+<!-- Texto do agente: negrito e citações clicáveis, sem HTML cru. -->
+{#snippet rich(text: string)}
+  {#each parts(text) as p}
+    {#if p.cite}
+      {const c = $derived(p.cite)}
+      <button class="cite" title="Abrir o trecho de origem" onclick={() => open(c.path, c.block)}>↗ origem</button>
+    {:else if p.bold}<strong>{p.bold}</strong>{:else}{p.text}{/if}
+  {/each}
+{/snippet}
+
 <header>
   {#if recording}
     <span class={["dot", { paused: status.state === "paused" }]}></span>
@@ -325,6 +337,18 @@
           </ul>
         {/if}
       {/each}
+      {#if note.actions?.length}
+        <h2>Ações do copiloto</h2>
+        {#each note.actions as a}
+          <p class="line agent"><time>{clock(a.secs)}</time> <strong>{a.kind}</strong> {@render rich(a.text)}</p>
+        {/each}
+      {/if}
+      {#if note.screens?.length}
+        <h2>Tela</h2>
+        {#each note.screens as s}
+          <p class="line"><time>{clock(s.secs)}</time> {s.text}</p>
+        {/each}
+      {/if}
       <h2>Transcrição</h2>
       {#each note.lines as line (line.id)}
         <p class={["line", { hit: highlight === line.id }]} id="s{line.id}">
@@ -342,12 +366,7 @@
     <div class="messages" bind:this={messages}>
       {#each chat as m}
         <div class="msg {m.role}">
-          {#each parts(m.text) as p}
-            {#if p.cite}
-              {const c = $derived(p.cite)}
-              <button class="cite" title="Abrir o trecho de origem" onclick={() => open(c.path, c.block)}>↗ origem</button>
-            {:else if p.bold}<strong>{p.bold}</strong>{:else}{p.text}{/if}
-          {/each}
+          {@render rich(m.text)}
           {#if !m.text && busy}<em>consultando as notas…</em>{/if}
           {#if m.meta}<small>{m.meta}</small>{/if}
         </div>
