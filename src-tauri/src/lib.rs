@@ -939,13 +939,24 @@ fn block_read(app: AppHandle, path: String, block: String) -> Cmd<String> {
     app.state::<State>().store.lock().unwrap().read(&path, Some(&block), 2).map_err(text)
 }
 
+/// A nota está dentro de um vault do Obsidian? A marca é a pasta `.obsidian` na raiz do vault.
+// ponytail: vault copiado de outra máquina tem a pasta sem estar registrado no Obsidian; aí o erro ainda é o dele.
+fn in_obsidian_vault(note: &Path) -> bool {
+    note.ancestors().skip(1).any(|dir| dir.join(".obsidian").is_dir())
+}
+
 /// Abre a nota no Obsidian (se a pasta estiver num vault) ou no app padrão do sistema.
 #[tauri::command(async)]
 fn note_open(app: AppHandle, path: String, obsidian: bool) -> Cmd<()> {
     let st = app.state::<State>();
     load_note(&st, &path).map_err(text)?;
-    let abs = st.store.lock().unwrap().dir().join(&path).to_string_lossy().into_owned();
+    let dir = st.store.lock().unwrap().dir().to_path_buf();
+    let abs = dir.join(&path).to_string_lossy().into_owned();
     if obsidian {
+        // Fora de um vault o Obsidian só mostra "Vault not found", sem dizer o que fazer.
+        if !in_obsidian_vault(Path::new(&abs)) {
+            return Err(format!("A pasta das notas não está num vault do Obsidian. No Obsidian, escolha \"Abrir pasta como cofre\" (Open folder as vault) e aponte para {}; ou mude a pasta das notas, em Ajustes, para dentro do seu vault.", dir.display()));
+        }
         let encoded: String = abs.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~/".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
         app.opener().open_url(format!("obsidian://open?path={encoded}"), None::<&str>).map_err(|e| e.to_string())
     } else {
@@ -1681,6 +1692,17 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn obsidian_vault_is_marked_by_its_folder() {
+        let root = std::env::temp_dir().join(format!("copilot-vault-{}", std::process::id()));
+        let note = root.join("Reuniões/x.md");
+        std::fs::create_dir_all(note.parent().unwrap()).unwrap();
+        assert!(!in_obsidian_vault(&note), "pasta comum");
+        std::fs::create_dir_all(root.join(".obsidian")).unwrap();
+        assert!(in_obsidian_vault(&note), "a marca fica na raiz, acima da pasta das notas");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn purge_keeps_sessions_without_note() {
