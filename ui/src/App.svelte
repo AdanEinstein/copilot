@@ -85,9 +85,11 @@
     if (!note) return;
     if (current?.path !== path) replacing = false;
     current = { path, note };
-    highlight = block ?? null;
+    const missing = block !== undefined && !note.lines.some((l) => l.id === block);
+    highlight = missing ? null : (block ?? null);
+    if (missing) error = "O trecho citado não existe nesta nota.";
     await tick();
-    if (block) document.getElementById(`s${block}`)?.scrollIntoView({ block: "center", behavior: "smooth" });
+    if (highlight !== null) document.getElementById(`s${block}`)?.scrollIntoView({ block: "center", behavior: "smooth" });
   }
 
   async function record() {
