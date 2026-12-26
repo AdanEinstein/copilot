@@ -7,8 +7,7 @@
   --muted: light-dark(#605e58, #a6a39c); /* 4,5:1 ou mais em --bg, --panel e --hit */
   --line: light-dark(#e3e1dc, #34373b); /* só divisória: não delimita controle */
   --edge: light-dark(#85827b, #7b7e83); /* borda de controle: 3:1 ou mais em --bg e --panel */
-  --accent: #ef4444; /* o coral do ponto da logo, igual nos dois temas: botão principal e ponto de gravação */
-  --on-accent: #10131a; /* tinta sobre o coral, como na logo; branco não chega a 4,5:1 */
+  --accent: #ef4444; /* o coral do pingo da logo: ponto de gravação, caixa marcada e cursor; nunca preenche botão, onde lê como vermelho */
   --accent-text: light-dark(#c42121, #f87171); /* a marca em texto: fala do usuário, ação irreversível armada e erro */
   --select: light-dark(#e4e2dc, #34373b); /* item escolhido e citação: neutro, para o coral continuar raro */
   --hover: light-dark(#ecebe6, #2e3034);
@@ -106,18 +105,19 @@ select:disabled {
   outline-offset: 2px;
 }
 
+/* O botão principal é a placa da logo: tinta com texto em papel (no tema escuro, o inverso). */
 button.primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--on-accent);
+  background: var(--text);
+  border-color: var(--text);
+  color: var(--bg);
 }
 
 button.primary:hover:not(:disabled) {
-  background: color-mix(in oklab, var(--accent) 86%, var(--text));
+  background: color-mix(in oklab, var(--text) 86%, var(--bg));
 }
 
 button.primary:active:not(:disabled) {
-  background: color-mix(in oklab, var(--accent) 74%, var(--text));
+  background: color-mix(in oklab, var(--text) 74%, var(--bg));
 }
 
 /* Só a ação irreversível já armada: o gatilho ("Descartar", "Apagar") é um botão comum. */
@@ -142,9 +142,9 @@ button.record {
   font-weight: 600;
 }
 
-/* Dentro do botão de gravar o ponto é da cor do texto: coral sobre coral sumiria. */
+/* O pingo da logo sobre a placa. No tema escuro a placa é clara e leva o vermelho do kit para fundo claro (3:1 ou mais). */
 button.record .dot {
-  background: currentColor;
+  background: light-dark(var(--accent), #dc2626);
 }
 
 button[aria-expanded="true"] {

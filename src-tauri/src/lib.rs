@@ -1314,25 +1314,36 @@ fn purge_old_audio(sessions: &Path, days: u64, skip: Option<&Path>) {
 
 /// No Wayland a janela não carrega ícone: o GNOME procura uma entrada `.desktop` cujo
 /// `StartupWMClass` seja o id que o app anuncia (`copilot`) e, sem ela, mostra a engrenagem genérica.
-/// O pacote instalado traz a sua; rodando do repositório não há nenhuma, então esta grava uma,
-/// fora do menu de aplicativos, que só liga a janela ao ícone. Vale a partir da abertura seguinte.
-// ponytail: só em desenvolvimento e só no Linux; um binário de release copiado à mão fica sem ícone até ser instalado pelo pacote.
-#[cfg(all(target_os = "linux", debug_assertions))]
-fn dev_desktop_entry() {
-    let Some(share) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))) else { return };
+/// O pacote instalado traz a sua. Um binário aberto direto de `target/` não tem nenhuma, então
+/// este grava a entrada e o ícone na pasta do usuário. Vale a partir da abertura seguinte.
+/// O de release vira um lançador comum ("Copilot" no menu de aplicativos); o de desenvolvimento
+/// fica fora do menu e só liga a janela ao ícone.
+// ponytail: o lançador aponta para onde o binário estava quando rodou; se ele mudar de pasta, a entrada se corrige na abertura seguinte.
+#[cfg(target_os = "linux")]
+fn desktop_entry() {
     let Ok(exe) = std::env::current_exe() else { return };
-    let entry = format!(
-        "[Desktop Entry]\nType=Application\nName=Copilot (desenvolvimento)\nExec=\"{}\"\nIcon={}/icons/icon.png\nStartupWMClass=copilot\nNoDisplay=true\n",
-        exe.display(),
-        env!("CARGO_MANIFEST_DIR")
-    );
-    let file = share.join("applications/copilot-dev.desktop");
-    if std::fs::read_to_string(&file).is_ok_and(|current| current == entry) {
+    // Pacote (.deb, .rpm) e AppImage cuidam disso sozinhos; a pasta montada do AppImage nem existe depois.
+    if exe.starts_with("/usr") || std::env::var_os("APPIMAGE").is_some() {
         return;
     }
-    if let Err(e) = std::fs::create_dir_all(file.parent().unwrap()).and_then(|()| std::fs::write(&file, entry)) {
-        log(&format!("não consegui gravar {}: {e}", file.display()));
-    }
+    let Some(share) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))) else { return };
+    let icon = share.join("icons/hicolor/256x256/apps/copilot.png");
+    let (name, title, hidden) = if cfg!(debug_assertions) { ("copilot-dev.desktop", "Copilot (desenvolvimento)", "NoDisplay=true\n") } else { ("copilot.desktop", "Copilot", "") };
+    let entry = format!(
+        "[Desktop Entry]\nType=Application\nName={title}\nComment=Copiloto de reuniões\nExec=\"{}\"\nIcon={}\nStartupWMClass=copilot\nTerminal=false\nCategories=Office;\n{hidden}",
+        exe.display(),
+        icon.display()
+    );
+    let put = |file: &Path, bytes: &[u8]| {
+        if std::fs::read(file).is_ok_and(|current| current == bytes) {
+            return;
+        }
+        if let Err(e) = std::fs::create_dir_all(file.parent().unwrap()).and_then(|()| std::fs::write(file, bytes)) {
+            log(&format!("não consegui gravar {}: {e}", file.display()));
+        }
+    };
+    put(&icon, include_bytes!("../icons/128x128@2x.png"));
+    put(&share.join("applications").join(name), entry.as_bytes());
 }
 
 fn setup(app: &AppHandle) -> Result<()> {
@@ -1401,8 +1412,8 @@ fn setup(app: &AppHandle) -> Result<()> {
         purge_old_audio(&data.join("sessions"), cfg.audio_retention_days, None);
     }
 
-    #[cfg(all(target_os = "linux", debug_assertions))]
-    dev_desktop_entry();
+    #[cfg(target_os = "linux")]
+    desktop_entry();
 
     let toggle = MenuItem::with_id(app, "toggle", "Gravar", true, None::<&str>)?;
     let suggest = MenuItem::with_id(app, "suggest", "Sugerir resposta", true, None::<&str>)?;

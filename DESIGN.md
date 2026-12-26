@@ -9,7 +9,6 @@ colors:
   rule: "#e3e1dc"
   control-edge: "#85827b"
   logo-coral: "#ef4444"
-  on-coral: "#10131a"
   coral-text: "#c42121"
   selection-tint: "#e4e2dc"
   hover-tint: "#ecebe6"
@@ -69,8 +68,8 @@ components:
   button-hover:
     backgroundColor: "{colors.hover-tint}"
   button-primary:
-    backgroundColor: "{colors.logo-coral}"
-    textColor: "{colors.on-coral}"
+    backgroundColor: "{colors.ink}"
+    textColor: "{colors.paper}"
     rounded: "{rounded.md}"
     padding: "5px 11px"
   button-danger:
@@ -114,7 +113,7 @@ components:
 
 A interface é papel de ata. A nota da reunião ocupa a folha clara no centro; a barra, a lista e o Copiloto ficam no tom de papel recuado em volta dela. O texto vem primeiro, e todo item extraído carrega a marca de onde saiu: um horário clicável que leva à fala.
 
-As cores da janela são as três da logo: a tinta escura, o papel claro e o coral do ponto. Tinta e papel fazem quase tudo. O coral aparece pouco e sempre no mesmo papel: o botão principal de cada contexto e o ponto de gravação. Não há gradiente, sombra de enfeite nem ilustração. O que desenha a tela são os estados: gravando, em pausa, gerando a nota, confirmação armada, item escolhido. Durante a reunião o app não se mexe além do ponto de gravação.
+As cores da janela são as três da logo: a tinta escura, o papel claro e o coral do ponto. Tinta e papel fazem quase tudo. O coral aparece pouco e sempre como na logo, em forma de ponto: o pingo do botão de gravar e o ponto de gravação. O botão principal de cada contexto é a placa da logo, tinta com texto em papel. Não há gradiente, sombra de enfeite nem ilustração. O que desenha a tela são os estados: gravando, em pausa, gerando a nota, confirmação armada, item escolhido. Durante a reunião o app não se mexe além do ponto de gravação.
 
 Os temas claro e escuro são a mesma folha em duas luzes, escolhidos pelo sistema. Os valores do cabeçalho deste arquivo são os do tema claro; o par escuro de cada um está em `ui/src/app.css` e em `.impeccable/design.json`.
 
@@ -122,7 +121,7 @@ Os temas claro e escuro são a mesma folha em duas luzes, escolhidos pelo sistem
 - Folha de leitura clara no centro, apoio recuado em volta.
 - Fonte do sistema, uma família só.
 - As três cores da logo: tinta, papel e coral.
-- Coral raro: botão principal e ponto de gravação.
+- Coral raro: só o pingo de gravação. Botão principal em tinta.
 - Movimento só para mudança de estado.
 
 ## Colors
@@ -130,7 +129,7 @@ Os temas claro e escuro são a mesma folha em duas luzes, escolhidos pelo sistem
 Neutros quentes de papel e um coral, tirados da logo.
 
 ### Primary
-- **Coral da Logo** (#ef4444, igual nos dois temas): o ponto da logo. Preenche o botão principal e o ponto de gravação; colore a caixa marcada e a seleção de texto. Sobre ele o texto é **Tinta sobre Coral** (#10131a), como na logo: branco não chega a 4,5:1.
+- **Coral da Logo** (#ef4444, igual nos dois temas): o pingo da logo. É o ponto de gravação e o pingo do botão de gravar; colore a caixa marcada, o cursor de texto e a seleção. Nunca preenche botão: em área grande, com texto por cima, o mesmo hex lê como vermelho e deixa de parecer a logo. Sobre a placa clara do botão principal no tema escuro, o pingo usa o vermelho do kit para fundo claro (#dc2626).
 - **Coral de Texto** (#c42121; no escuro #f87171): o coral com contraste para texto. Nome "Eu" na transcrição, ação irreversível já armada e mensagem de erro.
 
 ### Neutral
@@ -145,7 +144,7 @@ Neutros quentes de papel e um coral, tirados da logo.
 - **Marca-texto** (#fff3c4; no escuro #4a3f12): a fala de origem logo depois do salto da citação.
 
 ### Named Rules
-**A Regra do Coral Raro.** Em cada contexto há no máximo um botão preenchido de coral: "Gravar reunião" parado, "Parar e gerar nota" gravando, "Retomar" em pausa, "Salvar", "Enviar", "Confirmar". Escolha, citação e passagem do cursor são neutras, para o coral não virar ruído.
+**A Regra do Coral Raro.** O coral é um ponto, como na logo, nunca uma área. Em cada contexto há no máximo um botão principal, em tinta: "Gravar reunião" parado, "Parar e gerar nota" gravando, "Retomar" em pausa, "Salvar", "Enviar", "Confirmar". Escolha, citação e passagem do cursor são neutras.
 
 **A Regra do Perigo sem Cor.** A marca é vermelha, então vermelho não pode ser o aviso de perigo. O gatilho de uma ação destrutiva ("Descartar", "Apagar", "Gerar de novo") é um botão comum. O que protege é o nome da consequência e os dois cliques. Só a ação já armada ("Apagar o áudio", "Substituir") leva Coral de Texto, por no máximo dez segundos.
 
@@ -198,8 +197,8 @@ Cantos discretos e constantes: 6px em botão e campo, 8px em caixa de confirmaç
 
 ### Buttons
 - **Padrão**: Folha, Borda de Controle, 6px de canto, 5px 11px. Sob o cursor, Tinta de Passagem; pressionado, Pauta; desabilitado, 50% de opacidade.
-- **Primário**: Coral da Logo com texto em Tinta sobre Coral. Um por contexto.
-- **Gravar**: o primário em peso 600, com um ponto em Tinta sobre Coral à esquerda. É a logo virada em botão.
+- **Primário**: Tinta com texto em Papel (no tema escuro, o inverso). Um por contexto.
+- **Gravar**: o primário em peso 600, com o pingo em Coral da Logo à esquerda. É a logo virada em botão: placa de tinta, texto de papel, pingo coral.
 - **Destrutivo armado**: o padrão com texto em Coral de Texto. Só existe depois do primeiro clique.
 - **Pequeno**: 12px, 2px 8px, 24px de altura mínima. Ações da nota, lista e rodapés de apoio.
 - **Foco**: contorno de 2px em Tinta com 2px de afastamento, em todo elemento focável.
@@ -228,8 +227,8 @@ A fala do usuário é um balão em Folha com borda de Pauta, recuado 40px. A res
 ## Do's and Don'ts
 
 ### Do:
-- **Do** usar o Coral da Logo (#ef4444) com texto em Tinta sobre Coral (#10131a), nunca com texto branco.
-- **Do** manter um só botão coral por contexto.
+- **Do** usar o Coral da Logo (#ef4444) só em forma de ponto, sobre tinta ou papel, como na logo.
+- **Do** manter um só botão principal por contexto.
 - **Do** usar Borda de Controle (#85827b) em todo controle e Pauta (#e3e1dc) só em divisória.
 - **Do** dar a cada estado uma forma além da cor: texto, anel, fundo ou rótulo "Erro:".
 - **Do** escrever o nome da consequência no botão destrutivo: "Apagar o áudio", não "Sim".
@@ -238,7 +237,7 @@ A fala do usuário é um balão em Folha com borda de Pauta, recuado 40px. A res
 
 ### Don't:
 - **Don't** usar o Coral da Logo (#ef4444) em texto: para texto existe o Coral de Texto (#c42121).
-- **Don't** pintar de coral o gatilho de uma ação destrutiva, a linha escolhida, a citação ou o anel de foco.
+- **Don't** preencher botão com coral nem pintar de coral o gatilho de uma ação destrutiva, a linha escolhida, a citação ou o anel de foco.
 - **Don't** acrescentar uma segunda cor de destaque: as cores da janela são as da logo.
 - **Don't** pôr ilustração, gradiente ou sombra decorativa na janela.
 - **Don't** usar emoji ou glifo Unicode no lugar de ícone.
