@@ -47,6 +47,10 @@
   let secret = $state("");
   let importing = $state("");
   let discarding = $state(false);
+  let starting = $state(false);
+  let sending = $state(false); // importação em andamento
+  let replacing = $state(false); // "Extrair de novo" esperando a confirmação
+  let reextracting = $state(""); // caminho da nota sendo extraída de novo
 
   const recording = $derived(status.state === "recording" || status.state === "paused");
   const working = $derived(["transcribing", "extracting", "discarding"].includes(status.state));
@@ -76,10 +80,35 @@
   async function open(path: string, block?: number) {
     const note = await run<Note>("note_get", { path });
     if (!note) return;
+    if (current?.path !== path) replacing = false;
     current = { path, note };
     highlight = block ?? null;
     await tick();
     if (block) document.getElementById(`s${block}`)?.scrollIntoView({ block: "center", behavior: "smooth" });
+  }
+
+  async function record() {
+    starting = true;
+    await run("record_start");
+    starting = false;
+  }
+
+  async function importFile() {
+    sending = true;
+    // O "Copiar como caminho" do Windows põe aspas em volta.
+    await run("import_audio", { path: importing.trim().replace(/^(["'])(.*)\1$/, "$2") });
+    if (!error) importing = "";
+    sending = false;
+  }
+
+  async function reextract(path: string) {
+    replacing = false;
+    reextracting = path;
+    const renamed = await run<string>("note_reextract", { path });
+    reextracting = "";
+    if (!renamed) return;
+    await refresh();
+    if (current?.path === path) await open(renamed); // o usuário pode ter ido para outra nota
   }
 
   const KINDS: Record<string, string> = { briefing: "Briefing de hoje", onboarding: "Configuração inicial" };
@@ -190,7 +219,7 @@
       <button class="danger" onclick={() => (discarding = true)}>Descartar</button>
     {/if}
   {:else}
-    <button class="record" disabled={working} onclick={() => run("record_start")}>● Gravar reunião</button>
+    <button class="record" disabled={working || starting} onclick={record}>{starting ? "Iniciando…" : "● Gravar reunião"}</button>
     <span class={["state", { error: status.state === "error" }]}>{LABEL[status.state] ?? status.state}</span>
   {/if}
   <span class="grow"></span>
@@ -218,14 +247,13 @@
     {/each}
     <form
       class="import"
-      onsubmit={async (e) => {
+      onsubmit={(e) => {
         e.preventDefault();
-        await run("import_audio", { path: importing.trim() });
-        if (!error) importing = "";
+        importFile();
       }}
     >
       <label>Importar gravação (caminho do arquivo de áudio ou vídeo)<input bind:value={importing} placeholder="/caminho/reuniao.mp4" /></label>
-      <button disabled={!importing.trim() || recording || working}>Importar</button>
+      <button disabled={!importing.trim() || recording || working || sending}>Importar</button>
     </form>
   </nav>
 
@@ -238,15 +266,13 @@
         {day(note.date)} · {note.start} · {note.duration_min} min
         <button onclick={() => run("note_open", { path, obsidian: true })}>Abrir no Obsidian</button>
         <button onclick={() => run("note_open", { path, obsidian: false })}>Abrir arquivo</button>
-        <button
-          disabled={working}
-          onclick={async () => {
-            const renamed = await run<string>("note_reextract", { path });
-            if (renamed) {
-              await refresh();
-              await open(renamed);
-            }
-          }}>Extrair de novo</button>
+        {#if replacing}
+          Substitui o resumo e os itens. Seções que você escreveu à mão no arquivo são removidas; uma cópia fica guardada.
+          <button onclick={() => (replacing = false)}>Cancelar</button>
+          <button class="danger" disabled={working || !!reextracting} onclick={() => reextract(path)}>Substituir</button>
+        {:else}
+          <button disabled={working || !!reextracting} onclick={() => (replacing = true)}>{reextracting === path ? "Extraindo…" : "Extrair de novo"}</button>
+        {/if}
       </p>
       {#if note.summary}
         <h2>Resumo</h2>
