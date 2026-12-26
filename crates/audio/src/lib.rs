@@ -252,7 +252,8 @@ impl Resampler {
     const TAPS: usize = 63;
 
     pub fn new(in_rate: u32) -> Self {
-        let fc = 7200.0 / in_rate as f64; // corte abaixo de Nyquist de 16 kHz
+        // Corte abaixo do Nyquist da saída (16 kHz) e da entrada (headset em 8 kHz).
+        let fc = 7200.0_f64.min(0.45 * in_rate as f64) / in_rate as f64;
         let mid = (Self::TAPS - 1) as f64 / 2.0;
         let mut taps: Vec<f64> = (0..Self::TAPS)
             .map(|n| {
@@ -362,6 +363,22 @@ mod tests {
             assert!((voice.len() as i64 - RATE as i64).abs() <= 2, "{rate}: {} amostras", voice.len());
             assert!((rms(&voice[1000..]) - 0.707).abs() < 0.02, "{rate}: 1 kHz atenuado");
             assert!(rms(&run(12_000.0)[1000..]) < 0.02, "{rate}: 12 kHz vazou (aliasing)");
+        }
+    }
+
+    #[test]
+    fn resampler_handles_low_input_rates() {
+        for rate in [8_000, 11_025] {
+            // Em 1 kHz a faixa é mais larga: a interpolação linear atenua tons altos quando a entrada é lenta.
+            for (freq, min, max) in [(500.0, 0.677, 0.737), (1_000.0, 0.62, 0.76)] {
+                let (mut r, mut out) = (Resampler::new(rate), Vec::new());
+                for block in sine(freq, rate, 1.0).chunks(441) {
+                    r.process(block, &mut out);
+                }
+                assert!((out.len() as i64 - RATE as i64).abs() <= 2, "{rate}: {} amostras", out.len());
+                let level = rms(&out[1000..]);
+                assert!(level > min && level < max, "{rate}: {freq} Hz com rms {level}");
+            }
         }
     }
 
