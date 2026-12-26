@@ -11,6 +11,7 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
 import { z } from "zod";
+import { isReadOnlyTool } from "./rules";
 
 const PROTOCOL = 1;
 const DEFAULT_MODEL = "claude-opus-5-6";
@@ -374,12 +375,13 @@ const APP_TOOLS = ["get_config", "propose_config_change", "undo_config_change", 
 
 /// Ferramentas de conector cujo nome indica só leitura passam direto; o resto pede
 /// a confirmação do usuário pelo app. Na dúvida, pergunta.
-const READS = /(^|_)(get|list|search|read|query|describe|fetch|find|show|status|view)(_|$)/i;
-const WRITES = /(write|create|update|delete|remove|send|add|post|put|set|reply|forward|trash|share|upload|comment|label|kill|run|compile|merge|approve|draft)/i;
+/// O usuário confere a entrada inteira, igual à que a ferramenta recebe: sem corte.
+const MAX_CONFIRM_CHARS = 20_000;
 const confirmExternal: CanUseTool = async (toolName, input) => {
-  const name = toolName.split("__").slice(2).join("__");
-  if (toolName.startsWith("mcp__") && READS.test(name) && !WRITES.test(name)) return { behavior: "allow", updatedInput: input };
-  const { allowed } = await callRust("confirm", { tool: toolName, detail: JSON.stringify(input, null, 1).slice(0, 1500) });
+  if (isReadOnlyTool(toolName)) return { behavior: "allow", updatedInput: input };
+  const detail = JSON.stringify(input, null, 1);
+  if (detail.length > MAX_CONFIRM_CHARS) return { behavior: "deny", message: "Entrada grande demais para o usuário conferir. Divida em partes menores." };
+  const { allowed } = await callRust("confirm", { tool: toolName, detail });
   return allowed ? { behavior: "allow", updatedInput: input } : { behavior: "deny", message: "O usuário não autorizou esta ação." };
 };
 
