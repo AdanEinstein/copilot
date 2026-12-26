@@ -1114,8 +1114,8 @@ fn asks_pending(app: AppHandle) -> Vec<Value> {
 }
 
 #[tauri::command(async)]
-fn ask_reply(app: AppHandle, id: u64, value: Value) {
-    assist::reply(&app, id, value);
+fn ask_reply(app: AppHandle, id: u64, value: Value) -> Cmd<()> {
+    if assist::reply(&app, id, value) { Ok(()) } else { Err("A pergunta do copiloto expirou. Peça de novo no chat.".into()) }
 }
 
 // ---------- inicialização ----------
