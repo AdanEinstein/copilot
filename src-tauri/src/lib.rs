@@ -188,6 +188,18 @@ fn text(e: anyhow::Error) -> String {
     format!("{e:#}")
 }
 
+static LOG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Registra no terminal e em `copilot.log`: o app instalado não tem terminal para olhar.
+/// Nunca passe texto de transcrição nem de nota.
+fn log(msg: &str) {
+    use std::io::Write;
+    eprintln!("{msg}");
+    if let Some(mut file) = LOG.get().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok()) {
+        let _ = writeln!(file, "{} {msg}", Local::now().format("%Y-%m-%d %H:%M:%S"));
+    }
+}
+
 fn elapsed(st: &State, state: &str) -> u64 {
     if matches!(state, "recording" | "paused") { st.recorded_secs.load(Relaxed) } else { 0 }
 }
@@ -331,7 +343,7 @@ fn start(app: &AppHandle) -> Result<()> {
         let (sidecar, model) = (st.sidecar.clone(), cfg.model_live.clone());
         std::thread::spawn(move || {
             if let Err(e) = sidecar.call("live.warm", json!({ "model": model })) {
-                eprintln!("pré-aquecimento do agente falhou: {e:#}");
+                log(&format!("pré-aquecimento do agente falhou: {e:#}"));
             }
         });
     }
@@ -426,7 +438,7 @@ fn watch_screen(app: &AppHandle, dir: &Path, interval: u64, model: &str, stopped
                             screens.lock().unwrap().push(Screen { secs, text });
                         }
                     }
-                    Err(e) => eprintln!("descrição da tela falhou: {e:#}"),
+                    Err(e) => log(&format!("descrição da tela falhou: {e:#}")),
                 }
             } else {
                 let _ = std::fs::remove_file(&shot); // tela igual: nada a guardar
@@ -466,7 +478,7 @@ fn finish(app: &AppHandle) -> Result<Recording> {
     let segments = s.live.and_then(|l| match l.worker.join() {
         Ok(Ok(())) => Some(std::mem::take(&mut *l.segments.lock().unwrap())),
         Ok(Err(e)) => {
-            eprintln!("transcrição ao vivo falhou, refazendo do áudio gravado: {e:#}");
+            log(&format!("transcrição ao vivo falhou, refazendo do áudio gravado: {e:#}"));
             None
         }
         Err(_) => None,
@@ -697,7 +709,7 @@ fn extract(app: &AppHandle, cfg: &Config, note: &mut Note) -> Result<()> {
         .collect();
     let rejected = note.reject_unsourced();
     if !rejected.is_empty() {
-        eprintln!("extração: {} item(ns) descartado(s) por não apontarem para uma fala real", rejected.len());
+        log(&format!("extração: {} item(ns) descartado(s) por não apontarem para uma fala real", rejected.len()));
     }
     Ok(())
 }
@@ -1008,7 +1020,7 @@ fn chat_send(app: AppHandle, text: String, kind: Option<String>) -> Cmd<Value> {
         let mut cfg = st.cfg.lock().unwrap().clone();
         cfg.onboarded = true;
         if let Err(e) = apply_config(&app, cfg) {
-            eprintln!("não consegui registrar o fim da conversa guiada: {e:#}");
+            log(&format!("não consegui registrar o fim da conversa guiada: {e:#}"));
         }
     }
     Ok(reply)
@@ -1140,7 +1152,7 @@ fn show_panel(app: &AppHandle) {
         .content_protected(hidden)
         .build();
     if let Err(e) = built {
-        eprintln!("não consegui abrir o painel: {e}");
+        log(&format!("não consegui abrir o painel: {e}"));
     }
 }
 
@@ -1243,6 +1255,10 @@ fn setup(app: &AppHandle) -> Result<()> {
     let config_file = std::env::var("COPILOT_CONFIG_FILE").map(PathBuf::from).unwrap_or(default_file);
     let history_file = config_file.with_extension("history.json");
     std::fs::create_dir_all(&data)?;
+    let log_file = LOG.get_or_init(|| data.join("copilot.log"));
+    if std::fs::metadata(log_file).is_ok_and(|m| m.len() > 1_000_000) {
+        let _ = std::fs::write(log_file, "");
+    }
     std::fs::create_dir_all(config_file.parent().unwrap())?;
 
     let mut opening: Vec<String> = vec![]; // problemas da abertura, mostrados no status inicial
@@ -1254,7 +1270,7 @@ fn setup(app: &AppHandle) -> Result<()> {
     // Sem a configuração não se sabe o prazo de retenção escolhido: nada de apagar áudio.
     let may_purge = loaded.is_ok();
     let mut cfg = loaded.unwrap_or_else(|e| {
-        eprintln!("configuração ilegível em {}: {e}", config_file.display());
+        log(&format!("configuração ilegível em {}: {e}", config_file.display()));
         let kept = config_file.with_file_name("config.invalid.json");
         opening.push(match std::fs::copy(&config_file, &kept) {
             Ok(_) => format!("A configuração estava ilegível e foi guardada em {}. Usando os padrões.", kept.display()),
@@ -1330,7 +1346,7 @@ fn setup(app: &AppHandle) -> Result<()> {
     }
     let hotkeys = app.state::<State>().cfg.lock().unwrap().clone();
     for problem in register_hotkeys(app, &hotkeys) {
-        eprintln!("{problem}");
+        log(&problem);
     }
 
     // Lembrete de prazos: ao abrir e depois a cada hora, no máximo um aviso por dia.
@@ -1483,7 +1499,8 @@ fn selftest(app: &AppHandle, secs: u64) {
         }
         Ok(())
     };
-    match run() {
+    let outcome = run();
+    match &outcome {
         Ok(()) => println!("SELFTEST ok"),
         Err(e) => println!("SELFTEST FALHOU: {e:#}"),
     }
@@ -1493,7 +1510,10 @@ fn selftest(app: &AppHandle, secs: u64) {
         println!("SELFTEST janela fechada");
         std::thread::sleep(Duration::from_secs(8));
     }
-    app.exit(0);
+    match outcome {
+        Ok(()) => app.exit(0),
+        Err(_) => app.exit(1),
+    }
 }
 
 pub fn run() {
