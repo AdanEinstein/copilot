@@ -608,10 +608,24 @@ fn process(app: &AppHandle, rec: Recording) -> Result<(String, Option<String>)> 
 }
 
 /// Troca o arquivo `old` pela nota atualizada (o título pode ter mudado o nome).
+// ponytail: grava antes de apagar; o plano 008 troca por `Store::replace`.
 fn replace(st: &State, old: &str, note: &Note) -> Result<String> {
     let store = st.store.lock().unwrap();
-    std::fs::remove_file(store.dir().join(old))?;
-    store.save(note)
+    let new = store.save(note)?;
+    if new != old {
+        std::fs::remove_file(store.dir().join(old))?;
+        store.sync()?;
+    }
+    Ok(new)
+}
+
+/// Mantém concluído, na lista refeita, o item que já estava: mesmo tipo e mesmo texto ou
+/// mesmas falas de origem (o modelo costuma reescrever o texto).
+fn inherit_done(old: &[Item], new: &mut [Item]) {
+    let key = |i: &Item| i.text.trim().to_lowercase();
+    for item in new {
+        item.done |= old.iter().any(|o| o.done && o.kind == item.kind && (key(o) == key(item) || (!o.sources.is_empty() && o.sources == item.sources)));
+    }
 }
 
 #[derive(Deserialize)]
@@ -814,7 +828,20 @@ fn note_reextract(app: AppHandle, path: String) -> Cmd<String> {
     let st = app.state::<State>();
     let cfg = st.cfg.lock().unwrap().clone();
     let mut note = load_note(&st, &path).map_err(text)?;
-    extract(&app, &cfg, &mut note).and_then(|()| replace(&st, &path, &note)).map_err(text)
+    let old = note.items.clone();
+    extract(&app, &cfg, &mut note).map_err(text)?;
+    inherit_done(&old, &mut note.items);
+    backup(&st, &path).and_then(|()| replace(&st, &path, &note)).map_err(text)
+}
+
+/// Copia a nota como está em disco para `data/backups` antes de ela ser refeita.
+fn backup(st: &State, path: &str) -> Result<()> {
+    let dir = st.data.join("backups");
+    std::fs::create_dir_all(&dir)?;
+    let current = st.store.lock().unwrap().dir().join(path);
+    let name = current.file_name().context("nota sem nome de arquivo")?.to_string_lossy().into_owned();
+    std::fs::copy(&current, dir.join(format!("{}-{name}", Local::now().format("%Y%m%d-%H%M%S")))).context("copiando a nota antes de refazer")?;
+    Ok(())
 }
 
 #[tauri::command(async)]
