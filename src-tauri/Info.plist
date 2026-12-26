@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Só macOS: sem estas chaves o sistema entrega silêncio no lugar do áudio, sem erro (PLANO.md, 5.1). -->
+<plist version="1.0">
+<dict>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>O Copilot grava o microfone para transcrever a sua fala na reunião.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>O Copilot grava o áudio do sistema para transcrever a fala dos outros participantes.</string>
+</dict>
+</plist>

@@ -27,8 +27,15 @@ Decisões da Fase 2:
 - **Busca na lista usa o índice FTS5 que já existia** (`notes_search`), sem sincronizar a cada tecla.
 - **Diálogos são `<dialog>` nativos** (`showModal`): foco preso e fundo inerte sem código próprio. O Esc continua tratado pela janela, para a tecla segurada não fechar dois.
 - **Copiloto recolhível**: abaixo de 1000 px de largura ele começa fechado e a nota fica com a largura toda; o botão "Copiloto" abre e fecha em qualquer largura.
-- **A cor principal é o coral do ponto da logo** (`#ef4444`), com texto em tinta por cima, como na logo: texto branco fica em 3,76:1. Como a marca é vermelha, perigo não tem cor: o gatilho de uma ação destrutiva é um botão comum, e só a ação já armada leva texto coral. O anel de foco é da cor do texto, para um campo em foco não parecer um campo com erro.
-- **Ícone na barra do Linux em desenvolvimento**: no Wayland a janela não carrega ícone, e o GNOME procura uma entrada `.desktop` com `StartupWMClass` igual ao id que o app anuncia (`copilot`, medido com `WAYLAND_DEBUG`). O pacote instalado traz a sua; o binário de desenvolvimento grava `~/.local/share/applications/copilot-dev.desktop`, fora do menu de aplicativos. Sem `enableGTKAppId`: o id passaria a ser o identificador do app, que não bate com o nome da entrada do pacote.
+- **O botão principal é a placa da logo**: tinta com texto em papel, e o coral do pingo (`#ef4444`) só em ponto. O coral chegou a preencher o botão principal, com o mesmo hex da logo, mas em área grande e com texto escuro por cima lia como vermelho e não conversava com a logo; texto branco sobre ele fica em 3,76:1. Como a marca é vermelha, perigo não tem cor: o gatilho de uma ação destrutiva é um botão comum, e só a ação já armada leva texto coral. O anel de foco é da cor do texto, para um campo em foco não parecer um campo com erro.
+- **Ícone na barra do Linux**: no Wayland a janela não carrega ícone, e o GNOME procura uma entrada `.desktop` com `StartupWMClass` igual ao id que o app anuncia (`copilot`, medido com `WAYLAND_DEBUG`). O pacote instalado traz a sua. Aberto direto de `target/`, o app grava a entrada e o ícone em `~/.local/share`: o binário de release vira o lançador "Copilot" do menu de aplicativos (`copilot.desktop`); o de desenvolvimento fica fora do menu (`copilot-dev.desktop`). Sem `enableGTKAppId`: o id passaria a ser o identificador do app, que não bate com o nome da entrada do pacote. O ícone do arquivo no gerenciador de arquivos não muda: binário de Linux não carrega ícone.
+
+Publicação, decidida em 2026-12-26:
+
+- **O GitHub só empacota o que esta máquina não consegue**: o workflow `release` gera o `.exe` do Windows e o `.dmg` do macOS (Apple Silicon) e nada mais. Testes (`scripts/check.sh`) e pacotes do Linux rodam aqui, em `scripts/release.sh`, que cria a release e dispara o workflow. Ele não roda em push nem em pull request.
+- **Disparo manual na `main`, com a tag como entrada**: cache de build criado por uma tag não é visto pela tag seguinte; rodando na `main`, o cache do Rust serve de uma release para a outra.
+- **macOS com assinatura ad-hoc** (`signingIdentity: "-"`) e `Info.plist` com as chaves de microfone e de áudio do sistema. Sem conta de desenvolvedor da Apple o usuário ainda precisa liberar o app no primeiro uso. Segue não validado em máquina real.
+- **Página de divulgação em `docs/`**, servida pelo GitHub Pages direto da `main`, sem etapa de build.
 
 Desvios em relação ao texto abaixo, decididos durante a implementação:
 

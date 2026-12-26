@@ -1,6 +1,33 @@
+<p align="center"><img src="docs/logo/png/copilot-wordmark.png" alt="Copilot" width="260"></p>
+
 # Copilot de reuniões
 
-Grava a reunião (microfone + áudio do sistema), transcreve localmente, extrai resumo, decisões, tarefas e prazos com o Claude, salva em Markdown compatível com Obsidian e responde perguntas citando a origem.
+**Grave a reunião, transcreva no próprio computador e receba a ata pronta: resumo, decisões, tarefas e prazos em Markdown.** App desktop gratuito e de código aberto (licença [MIT](LICENSE)) para Windows, Linux e macOS.
+
+[Baixar a última versão](https://github.com/AdanEinstein/copilot/releases/latest) · [Página do projeto](https://adaneinstein.github.io/copilot/)
+
+![Janela do Copilot com a nota de uma reunião: resumo, decisões e tarefas, cada item com o horário da fala](docs/img/app.jpg)
+
+## O que ele faz
+
+- **Grava** o microfone e o áudio do sistema ao mesmo tempo.
+- **Transcreve localmente** (Parakeet, via sherpa-onnx): o áudio não sai do computador.
+- **Extrai a ata com o Claude**: resumo, decisões, tarefas, prazos e dúvidas em aberto. Vai só o texto, pelo login do Claude Code que você já tem.
+- **Cita a origem**: cada item leva o horário da fala, e um clique abre a transcrição naquele ponto.
+- **Salva em Markdown** compatível com Obsidian, com busca em todas as reuniões e tarefas marcáveis.
+- **Responde perguntas** sobre as suas reuniões e, durante a chamada, sugere respostas num painel flutuante.
+
+## Instalar
+
+| Sistema | Arquivo | Situação |
+|---|---|---|
+| Windows 10 e 11 | `.exe` | plataforma validada |
+| Linux | `.deb` ou `.AppImage` | ambiente de desenvolvimento (GNOME Wayland) |
+| macOS 14.6+ (Apple Silicon) | `.dmg` | experimental, ainda não validado em máquina real |
+
+Os arquivos ficam em [Releases](https://github.com/AdanEinstein/copilot/releases/latest). O app precisa do Claude Code instalado e logado (`claude`): o instalador não o embute. No macOS o app não é assinado pela Apple: na primeira vez, clique nele com o botão direito e escolha **Abrir**.
+
+## Desenvolvimento
 
 Plano e decisões: [PLANO.md](PLANO.md). Medições da Fase 1: [docs/MEDICOES.md](docs/MEDICOES.md).
 
@@ -110,3 +137,11 @@ ui/node_modules/.bin/tauri build --config src-tauri/tauri.bundle.conf.json
 ```
 
 O instalador não embute o Claude Code (311 MB): o agente usa o `claude` já instalado na máquina.
+
+## Publicar uma versão
+
+```bash
+scripts/release.sh
+```
+
+Roda `scripts/check.sh`, empacota o Linux nesta máquina, cria a release `v<versão>` (a de `src-tauri/tauri.conf.json`) e dispara o workflow `release`, que gera só o que esta máquina não consegue: o `.exe` do Windows e o `.dmg` do macOS. O workflow não roda em push nem em pull request.

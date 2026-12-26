@@ -1,0 +1,513 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Copilot de reuniões: transcrição local e ata automática com IA</title>
+<meta name="description" content="Grave reuniões, transcreva no seu computador e gere a ata com IA: resumo, decisões e tarefas em Markdown para o Obsidian. Gratuito e de código aberto.">
+<meta name="robots" content="index, follow">
+<link rel="canonical" href="https://adaneinstein.github.io/copilot/">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#1f2328">
+<link rel="icon" href="logo/web/favicon.ico" sizes="48x48">
+<link rel="icon" href="logo/web/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="logo/web/apple-touch-icon.png">
+
+<meta property="og:type" content="website">
+<meta property="og:locale" content="pt_BR">
+<meta property="og:site_name" content="Copilot de reuniões">
+<meta property="og:title" content="Copilot de reuniões: grave a reunião, a ata sai sozinha">
+<meta property="og:description" content="App de desktop que grava a reunião, transcreve no seu computador e extrai resumo, decisões, tarefas e prazos com o Claude. Tudo em Markdown, pronto para o Obsidian.">
+<meta property="og:url" content="https://adaneinstein.github.io/copilot/">
+<meta property="og:image" content="https://adaneinstein.github.io/copilot/logo/web/icon-512.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="512">
+<meta property="og:image:height" content="512">
+<meta property="og:image:alt" content="Símbolo do Copilot: duas barras claras sobre fundo escuro, uma delas com um ponto vermelho.">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="Copilot de reuniões: grave a reunião, a ata sai sozinha">
+<meta name="twitter:description" content="Grava a reunião, transcreve no seu computador e extrai resumo, decisões, tarefas e prazos com o Claude. Em Markdown, pronto para o Obsidian.">
+<meta name="twitter:image" content="https://adaneinstein.github.io/copilot/logo/web/icon-512.png">
+<meta name="twitter:image:alt" content="Símbolo do Copilot: duas barras claras sobre fundo escuro, uma delas com um ponto vermelho.">
+
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "Copilot de reuniões",
+  "alternateName": "Copilot",
+  "applicationCategory": "BusinessApplication",
+  "applicationSubCategory": "Gravação e transcrição de reuniões",
+  "operatingSystem": "Windows, macOS 14.6 ou mais novo, Linux",
+  "softwareVersion": "0.1.0",
+  "softwareRequirements": "Claude Code instalado e logado",
+  "description": "App de desktop que grava a reunião (microfone e áudio do sistema), transcreve no próprio computador e extrai resumo, decisões, tarefas e prazos com o Claude. Salva tudo em Markdown compatível com Obsidian e responde perguntas citando a origem.",
+  "inLanguage": "pt-BR",
+  "isAccessibleForFree": true,
+  "url": "https://adaneinstein.github.io/copilot/",
+  "downloadUrl": "https://github.com/AdanEinstein/copilot/releases/latest",
+  "sameAs": "https://github.com/AdanEinstein/copilot",
+  "image": "https://adaneinstein.github.io/copilot/logo/web/icon-512.png",
+  "offers": {
+    "@type": "Offer",
+    "price": "0",
+    "priceCurrency": "BRL"
+  }
+}
+</script>
+
+<style>
+:root {
+  color-scheme: light dark;
+  --paper: #f6f5f2;
+  --sheet: #ffffff;
+  --ink: #1f2328;
+  --muted: #605e58;
+  --rule: #e3e1dc;
+  --edge: #85827b;
+  --select: #e4e2dc;
+  --hover: #ecebe6;
+  --hit: #fff3c4;
+  --coral: #ef4444;
+  /* A placa da logo: tinta, papel e o pingo. Igual nos dois temas. */
+  --plate: #1f2328;
+  --on-plate: #f6f5f2;
+  --on-plate-muted: #a6a39c;
+  --plate-rule: #3b3f45;
+  --plate-edge: #7b7e83;
+  --plate-hover: #2e3034;
+  --pad: clamp(20px, 5vw, 56px);
+  --sec: clamp(64px, 9vw, 120px);
+  --mono: ui-monospace, "Cascadia Mono", "Segoe UI Mono", Consolas, Menlo, "DejaVu Sans Mono", monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #1b1c1e;
+    --sheet: #232528;
+    --ink: #e6e4df;
+    --muted: #a6a39c;
+    --rule: #34373b;
+    --edge: #7b7e83;
+    --select: #34373b;
+    --hover: #2e3034;
+    --hit: #4a3f12;
+  }
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  scroll-padding-top: 24px;
+}
+
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font: 400 1.0625rem/1.6 system-ui, -apple-system, "Segoe UI", sans-serif;
+  accent-color: var(--coral);
+  caret-color: var(--coral);
+  scrollbar-color: var(--edge) transparent;
+}
+
+::selection { background: #f9c6c6; color: #1f2328; }
+::selection { background: color-mix(in oklab, var(--coral) 30%, var(--sheet)); color: var(--ink); }
+.placa ::selection { background: #6d3135; color: #f6f5f2; }
+
+h1, h2, h3, p, ul, ol, dl, dd, figure, pre { margin: 0; }
+ul, ol { padding: 0; list-style: none; }
+img { max-width: 100%; height: auto; }
+
+a { color: inherit; text-decoration-line: underline; text-decoration-thickness: 1px; text-underline-offset: 0.2em; text-decoration-color: var(--edge); }
+a:hover { text-decoration-color: currentColor; }
+
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; border-radius: 2px; }
+.placa :focus-visible { outline-color: var(--on-plate); }
+
+.wrap { width: min(1180px, 100% - 2 * var(--pad)); margin-inline: auto; }
+
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+.pular { position: absolute; left: var(--pad); top: -80px; z-index: 2; padding: 10px 16px; border-radius: 6px; background: var(--on-plate); color: var(--plate); font-weight: 600; text-decoration: none; }
+.pular:focus { top: 12px; }
+
+code { font-family: var(--mono); font-size: 0.88em; padding: 1px 5px; border-radius: 4px; background: var(--select); }
+
+/* A placa: o fundo da logo em escala de página. */
+.placa { background: var(--plate); color: var(--on-plate); }
+.placa a { text-decoration-color: var(--plate-edge); }
+.placa a:hover { text-decoration-color: currentColor; }
+
+.barra { display: flex; align-items: center; justify-content: space-between; gap: 24px; padding-block: 18px; }
+.marca { display: block; width: 132px; flex: none; }
+.marca img { display: block; width: 100%; }
+.barra nav ul { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px clamp(16px, 3vw, 32px); }
+.barra nav a { display: inline-block; padding-block: 8px; font-size: 0.9375rem; text-decoration-line: none; }
+.barra nav a:hover { text-decoration-line: underline; }
+
+.hero { padding-block: clamp(36px, 7vw, 88px) clamp(48px, 6vw, 80px); }
+h1 { font-size: clamp(2.25rem, 8.4vw, 6rem); font-weight: 650; line-height: 1.02; letter-spacing: -0.035em; }
+h1 > span { display: block; }
+.ponto { display: inline-block; width: 0.2em; height: 0.2em; margin-left: 0.07em; border-radius: 50%; background: var(--coral); forced-color-adjust: none; }
+
+.hero-base { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 32px clamp(32px, 6vw, 96px); align-items: end; margin-top: clamp(28px, 4vw, 48px); }
+.lede { max-width: 34em; font-size: clamp(1.125rem, 1.6vw, 1.3125rem); line-height: 1.5; text-wrap: pretty; }
+.botoes { display: flex; flex-wrap: wrap; gap: 12px; }
+.meta { margin-top: 16px; font-size: 0.875rem; line-height: 1.5; color: var(--on-plate-muted); }
+
+.btn { display: inline-flex; align-items: center; justify-content: center; min-height: 48px; padding: 11px 22px; border: 1px solid var(--plate-edge); border-radius: 6px; font-size: 1rem; font-weight: 600; line-height: 1.2; white-space: nowrap; text-decoration-line: none; }
+.btn-principal { background: var(--on-plate); border-color: var(--on-plate); color: var(--plate); }
+.btn-principal:hover { background: #e4e2dc; border-color: #e4e2dc; }
+.btn-principal:active { background: #d3d1ca; border-color: #d3d1ca; }
+.btn-linha { background: transparent; color: var(--on-plate); }
+.btn-linha:hover { background: var(--plate-hover); }
+.btn-linha:active { background: var(--plate-rule); }
+
+/* A captura atravessa a borda entre a placa e o papel. */
+.vitrine-fundo { background: linear-gradient(to bottom, var(--plate) 50%, var(--paper) 50%); }
+.moldura { position: relative; aspect-ratio: 1180 / 720; overflow: hidden; border: 1px solid var(--edge); border-radius: 10px; background: var(--sheet); box-shadow: 0 12px 40px rgb(0 0 0 / 0.28); }
+.moldura img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: top left; padding: 0; font-size: 0.875rem; color: var(--muted); }
+.vitrine figcaption { padding-top: 14px; font-size: 0.875rem; color: var(--muted); }
+
+section { padding-block: var(--sec); }
+.pautada { border-top: 1px solid var(--rule); }
+h2 { font-size: clamp(1.625rem, 3.1vw, 2.375rem); font-weight: 650; line-height: 1.15; letter-spacing: -0.02em; text-wrap: balance; }
+h3 { font-size: 1.25rem; font-weight: 650; line-height: 1.3; text-wrap: balance; }
+.intro { margin-top: 16px; max-width: 36em; color: var(--muted); text-wrap: pretty; }
+
+/* Da gravação à nota: o tempo corre da esquerda para a direita. */
+.passos { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 40px 32px; margin-top: clamp(32px, 5vw, 56px); }
+.passos li { padding-top: 16px; border-top: 2px solid var(--ink); }
+.passos p { margin-top: 10px; font-size: 1rem; text-wrap: pretty; }
+
+/* A nota: o arquivo como ele fica no disco, com anotações à margem. */
+.nota-grade { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 40px clamp(32px, 5vw, 72px); align-items: start; margin-top: clamp(32px, 5vw, 56px); }
+.folha { border: 1px solid var(--rule); border-radius: 10px; background: var(--sheet); overflow: hidden; }
+.folha figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 16px; padding: 10px 28px; border-bottom: 1px solid var(--rule); font-size: 0.75rem; color: var(--muted); }
+.folha figcaption span:first-child { font-family: var(--mono); overflow-wrap: anywhere; }
+.folha pre { padding: 20px 28px 24px; font: 0.8125rem/1.7 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 2; }
+.folha pre b { font-weight: 700; }
+.folha .apagado { color: var(--muted); }
+.folha .fala { border-radius: 4px; scroll-margin-top: 96px; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+.folha .fala:target { background: var(--hit); }
+.folha .fala:target .apagado { color: inherit; }
+.folha .data { filter: grayscale(1); }
+.folha a, .folha .nb { white-space: nowrap; }
+.margem li { padding-block: 18px; border-top: 1px solid var(--rule); }
+.margem li:last-child { border-bottom: 1px solid var(--rule); }
+.margem h3 { font-size: 1.0625rem; }
+.margem p { margin-top: 6px; font-size: 1rem; color: var(--muted); text-wrap: pretty; }
+
+/* Seções em duas colunas: o título na margem, a pauta à direita. */
+.duas { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 7fr); gap: 32px clamp(32px, 6vw, 96px); align-items: start; }
+.pauta > div { display: grid; grid-template-columns: minmax(0, 12rem) minmax(0, 1fr); gap: 4px 32px; padding-block: 18px; border-top: 1px solid var(--rule); }
+.pauta > div:last-child { border-bottom: 1px solid var(--rule); }
+.pauta dt { font-weight: 600; }
+.pauta dd { max-width: 34em; text-wrap: pretty; }
+.pauta dd + dd { grid-column: 2; margin-top: 4px; color: var(--muted); font-size: 1rem; }
+.apos { margin-top: 20px; max-width: 34em; color: var(--muted); text-wrap: pretty; }
+.sub { margin-top: clamp(40px, 5vw, 56px); margin-bottom: 14px; }
+.sub:first-child { margin-top: 0; }
+
+/* Fecho: a placa de novo, com os instaladores. */
+.fecho h2 { font-size: clamp(2rem, 4.6vw, 3.5rem); letter-spacing: -0.03em; line-height: 1.05; }
+.fecho-grade { display: grid; grid-template-columns: minmax(0, 6fr) minmax(0, 5fr); gap: 48px clamp(32px, 6vw, 96px); align-items: end; }
+.fecho .intro { color: var(--on-plate-muted); max-width: 30em; }
+.fecho .botoes { margin-top: 28px; }
+.instaladores li { border-top: 1px solid var(--plate-rule); }
+.instaladores li:last-child { border-bottom: 1px solid var(--plate-rule); }
+.instaladores a { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: 2px 16px; padding: 14px 10px; margin-inline: -10px; border-radius: 6px; text-decoration-line: none; }
+.instaladores a:hover { background: var(--plate-hover); }
+.instaladores strong { font-weight: 600; }
+.instaladores .arquivo { font-family: var(--mono); font-size: 0.875rem; }
+.instaladores .estado { grid-column: 1 / -1; font-size: 0.875rem; color: var(--on-plate-muted); }
+.fecho .codigo { margin-top: 18px; font-size: 0.9375rem; }
+
+.rodape { border-top: 1px solid var(--plate-rule); padding-block: 28px 36px; font-size: 0.875rem; color: var(--on-plate-muted); }
+.rodape .wrap { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 32px; }
+.rodape ul { display: flex; flex-wrap: wrap; gap: 4px 24px; }
+.rodape a { display: inline-block; padding-block: 6px; color: var(--on-plate); }
+
+@media (min-width: 961px) {
+  .margem, .duas > div:first-child { position: sticky; top: 24px; }
+}
+@media (max-width: 960px) {
+  .passos { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .nota-grade, .duas, .fecho-grade { grid-template-columns: minmax(0, 1fr); }
+  .fecho-grade { align-items: start; }
+}
+@media (max-width: 720px) {
+  .hero-base { grid-template-columns: minmax(0, 1fr); align-items: start; }
+}
+@media (max-width: 560px) {
+  .passos { grid-template-columns: minmax(0, 1fr); gap: 28px; }
+  .pauta > div { grid-template-columns: minmax(0, 1fr); }
+  .pauta dd + dd { grid-column: 1; }
+  .folha figcaption, .folha pre { padding-inline: 16px; }
+  .marca { width: 112px; }
+  .barra nav .longe { display: none; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html { scroll-behavior: smooth; }
+  /* Como no app: nada se mexe além do ponto de gravação. Pulsa quatro vezes e fica aceso. */
+  .ponto { animation: pulso 1.2s ease-in-out 4 alternate; }
+  .folha .fala:target { animation: acende 2.6s cubic-bezier(0.16, 1, 0.3, 1); }
+}
+@keyframes pulso { from { opacity: 1; } to { opacity: 0.3; } }
+@keyframes acende { from { background: transparent; } }
+
+@media print {
+  .placa { background: none; color: #000; }
+  .vitrine-fundo { background: none; }
+}
+</style>
+</head>
+<body>
+<a class="pular" href="#conteudo">Pular para o conteúdo</a>
+
+<header class="placa">
+  <div class="wrap barra">
+    <div class="marca"><img src="logo/copilot-wordmark-reversed.svg" width="606" height="256" alt="Copilot"></div>
+    <nav aria-label="Nesta página">
+      <ul>
+        <li class="longe"><a href="#como-funciona">Como funciona</a></li>
+        <li class="longe"><a href="#nota">A nota</a></li>
+        <li><a href="#requisitos">Requisitos</a></li>
+        <li><a href="https://github.com/AdanEinstein/copilot">GitHub</a></li>
+      </ul>
+    </nav>
+  </div>
+</header>
+
+<main id="conteudo">
+  <section class="placa hero" aria-labelledby="titulo">
+    <div class="wrap">
+      <h1 id="titulo"><span>Grave a reunião.</span> <span>A ata sai sozinha<span class="ponto" aria-hidden="true"></span><span class="sr">.</span></span></h1>
+      <div class="hero-base">
+        <p class="lede">O Copilot é um app de desktop que grava a reunião, transcreve no seu próprio computador e extrai resumo, decisões, tarefas e prazos com o Claude. Tudo vira um arquivo Markdown, na sua pasta, pronto para o Obsidian.</p>
+        <div>
+          <div class="botoes">
+            <a class="btn btn-principal" href="https://github.com/AdanEinstein/copilot/releases/latest">Baixar</a>
+            <a class="btn btn-linha" href="https://github.com/AdanEinstein/copilot">Ver o código no GitHub</a>
+          </div>
+          <p class="meta">Gratuito e de código aberto. Windows, macOS e Linux. Versão 0.1.0.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div class="vitrine">
+    <figure>
+      <div class="vitrine-fundo">
+        <div class="wrap">
+          <div class="moldura">
+            <img src="img/app.jpg" width="1180" height="720" fetchpriority="high" alt="Captura de tela da janela principal do Copilot, no tema claro: à esquerda, a lista de reuniões; no centro, a nota de uma reunião com resumo, decisões, tarefas e o horário de origem de cada item; à direita, a coluna do Copiloto, com o campo de perguntas.">
+          </div>
+        </div>
+      </div>
+      <figcaption class="wrap">A janela principal do Copilot, no tema claro.</figcaption>
+    </figure>
+  </div>
+
+  <section id="como-funciona" aria-labelledby="t-como">
+    <div class="wrap">
+      <h2 id="t-como">Da gravação à nota, sem anotar</h2>
+      <p class="intro">Você presta atenção na conversa. Dias depois, a nota diz quem prometeu o quê e para quando.</p>
+      <ol class="passos">
+        <li>
+          <h3>Você clica em Gravar</h3>
+          <p>O Copilot grava o microfone e o áudio do sistema, em duas trilhas: o que você fala e o que os outros falam. A gravação só começa por clique ou atalho.</p>
+        </li>
+        <li>
+          <h3>Durante a reunião</h3>
+          <p>A transcrição é feita ao vivo, no seu computador. Um painel flutuante oferece “Sugerir resposta” e “Explicar tela”. No Windows, o painel fica fora do compartilhamento de tela.</p>
+        </li>
+        <li>
+          <h3>Você para a gravação</h3>
+          <p>O Claude lê a transcrição e extrai resumo, decisões, tarefas e prazos. A nota é salva em Markdown, sem outra ação sua.</p>
+        </li>
+        <li>
+          <h3>Dias depois</h3>
+          <p>Pergunte ao Copiloto o que ficou combinado: ele responde citando a origem. Busque em todas as notas e marque as tarefas que já fez.</p>
+        </li>
+      </ol>
+    </div>
+  </section>
+
+  <section id="nota" class="pautada" aria-labelledby="t-nota">
+    <div class="wrap">
+      <h2 id="t-nota">A nota é um arquivo seu</h2>
+      <p class="intro">Um arquivo Markdown por reunião, na pasta que você escolher. Abre no Obsidian ou em qualquer editor de texto e continua legível sem o app.</p>
+      <div class="nota-grade">
+        <figure class="folha">
+          <figcaption><span>Reuniões/2026-12-22 1000 Deploy da API de pagamentos.md</span> <span>Nota de exemplo, com dados de demonstração</span></figcaption>
+<pre><span class="apagado">---
+tipo: reuniao
+data: 2026-12-22
+inicio: "10:00"
+duracao_min: 2
+---</span>
+<b># Deploy da API de pagamentos</b>
+
+<b>## Resumo</b>
+O deploy da API de pagamentos foi adiado de quarta para quinta, 24/12, porque o pipeline quebrava em homologação. O runbook e a revisão do rollback ficaram comigo, para sexta.
+
+<b>## Decisões</b>
+- O deploy da API de pagamentos passa para quinta, 24/12. (<a href="#s32">[[#^s32|00:00:31]]</a>, <a href="#s33">[[#^s33|00:00:48]]</a>)
+
+<b>## Tarefas</b>
+- [ ] Atualizar o runbook do deploy. — @Eu <span class="nb"><span class="data">📅</span> 2026-12-25</span> (<a href="#s32">[[#^s32|00:00:31]]</a>)
+
+<b>## Pendências de terceiros</b>
+- [ ] Mandar as credenciais do ambiente de homologação. — @Marina <span class="nb"><span class="data">📅</span> 2026-12-23</span> (<a href="#s33">[[#^s33|00:00:48]]</a>)
+
+<b>## Dúvidas em aberto</b>
+- Quem aprova a janela de manutenção? (<a href="#s34">[[#^s34|00:01:06]]</a>)
+
+<b>## Transcrição</b>
+
+<span class="fala" id="s31">**[00:00:12] Outros:** Sobre o deploy da API de pagamentos, a gente não vai conseguir na quarta, o pipeline ainda quebra em homologação. <span class="apagado">^s31</span></span>
+
+<span class="fala" id="s32">**[00:00:31] Eu:** Então move pra quinta. Eu atualizo o runbook e reviso o pull request do rollback até sexta. <span class="apagado">^s32</span></span>
+
+<span class="fala" id="s33">**[00:00:48] Outros:** Fechado, deploy na quinta. A Marina manda as credenciais de homologação até amanhã. <span class="apagado">^s33</span></span>
+
+<span class="fala" id="s34">**[00:01:06] Outros:** E quem aprova a janela de manutenção? Isso ninguém sabe ainda. <span class="apagado">^s34</span></span></pre>
+        </figure>
+        <ul class="margem">
+          <li>
+            <h3>Cada item aponta para a fala</h3>
+            <p>O horário entre parênteses é um link para o trecho da transcrição que originou o item. Clique em um horário da nota: a fala acende. No app é igual.</p>
+          </li>
+          <li>
+            <h3>Tarefas com dono e prazo</h3>
+            <p>São caixas de marcar comuns do Markdown. O que você prometeu fica em “Tarefas”; o que prometeram a você, em “Pendências de terceiros”.</p>
+          </li>
+          <li>
+            <h3>“Eu” e “Outros”</h3>
+            <p>O microfone vira “Eu” e o áudio do sistema vira “Outros”. O app não separa as vozes por pessoa.</p>
+          </li>
+          <li>
+            <h3>Sem origem, não entra</h3>
+            <p>Um item que não tem fala de origem não vai para a nota. Quando a resposta não está nas notas, o Copiloto diz que não encontrou.</p>
+          </li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section id="privacidade" class="pautada" aria-labelledby="t-priv">
+    <div class="wrap duas">
+      <div>
+        <h2 id="t-priv">O que fica na máquina e o que vai para o Claude</h2>
+        <p class="intro">O áudio não sai do seu computador. Para o Claude vai o texto.</p>
+      </div>
+      <div>
+        <dl class="pauta">
+          <div>
+            <dt>Áudio da reunião</dt>
+            <dd>Fica no seu computador. A transcrição é local, com o modelo Parakeet (via sherpa-onnx).</dd>
+          </div>
+          <div>
+            <dt>Texto da transcrição</dt>
+            <dd>Vai para o Claude, que extrai a nota e responde às suas perguntas. Usa o login do Claude Code que você já tem.</dd>
+          </div>
+          <div>
+            <dt>Recorte de tela</dt>
+            <dd>Vai para o Claude só quando você pede “Explicar tela”.</dd>
+          </div>
+          <div>
+            <dt>Notas</dt>
+            <dd>Arquivos Markdown na pasta que você escolher.</dd>
+          </div>
+          <div>
+            <dt>Modelo de transcrição</dt>
+            <dd>Baixado uma vez, no primeiro uso. São cerca de 640 MB.</dd>
+          </div>
+        </dl>
+        <p class="apos">Sem internet, o app grava e transcreve do mesmo jeito. A extração e o chat dependem do Claude e podem ser refeitos depois.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="requisitos" class="pautada" aria-labelledby="t-req">
+    <div class="wrap duas">
+      <div>
+        <h2 id="t-req">Antes de instalar</h2>
+        <p class="intro">O Copilot está na versão 0.1.0 e é projeto de uma pessoa. Melhor saber agora o que já foi validado e o que ainda não foi.</p>
+      </div>
+      <div>
+        <h3 class="sub">Você precisa de</h3>
+        <dl class="pauta">
+          <div>
+            <dt>Claude Code</dt>
+            <dd>Instalado e logado. O instalador do Copilot não o embute: a extração e o chat usam o <code>claude</code> que já está na sua máquina.</dd>
+          </div>
+          <div>
+            <dt>640 MB livres</dt>
+            <dd>Para o modelo de transcrição, baixado no primeiro uso.</dd>
+          </div>
+          <div>
+            <dt><code>ffmpeg</code></dt>
+            <dd>Só se você for importar gravações que já tem.</dd>
+          </div>
+        </dl>
+
+        <h3 class="sub">Plataformas</h3>
+        <dl class="pauta">
+          <div>
+            <dt>Windows</dt>
+            <dd>É a plataforma validada.</dd>
+            <dd>Instalador <code>.exe</code></dd>
+          </div>
+          <div>
+            <dt>Linux</dt>
+            <dd>É onde o app é desenvolvido, em GNOME com Wayland.</dd>
+            <dd>Pacotes <code>.deb</code> e <code>.AppImage</code></dd>
+          </div>
+          <div>
+            <dt>macOS</dt>
+            <dd>Experimental: ainda não foi validado em uma máquina real. Exige macOS 14.6 ou mais novo, em Apple Silicon. O app não é assinado pela Apple: no primeiro uso, clique nele com o botão direito e escolha Abrir. No macOS 15 ou mais novo, a liberação fica em Ajustes do Sistema, em Privacidade e Segurança.</dd>
+            <dd>Imagem <code>.dmg</code></dd>
+          </div>
+        </dl>
+      </div>
+    </div>
+  </section>
+
+  <section id="baixar" class="placa fecho" aria-labelledby="t-baixar">
+    <div class="wrap fecho-grade">
+      <div>
+        <h2 id="t-baixar">Instale antes da próxima reunião.</h2>
+        <p class="intro">Os instaladores ficam na página de versões do GitHub. Você precisa do Claude Code instalado e logado.</p>
+        <div class="botoes">
+          <a class="btn btn-principal" href="https://github.com/AdanEinstein/copilot/releases/latest">Baixar a versão mais recente</a>
+        </div>
+      </div>
+      <div>
+        <ul class="instaladores" aria-label="Instaladores por plataforma">
+          <li><a href="https://github.com/AdanEinstein/copilot/releases/latest"><strong>Windows</strong> <span class="arquivo">.exe</span> <span class="estado">Plataforma validada</span></a></li>
+          <li><a href="https://github.com/AdanEinstein/copilot/releases/latest"><strong>macOS, Apple Silicon</strong> <span class="arquivo">.dmg</span> <span class="estado">Experimental, ainda não validado</span></a></li>
+          <li><a href="https://github.com/AdanEinstein/copilot/releases/latest"><strong>Linux</strong> <span class="arquivo">.deb ou .AppImage</span> <span class="estado">Ambiente de desenvolvimento</span></a></li>
+        </ul>
+        <p class="codigo">Prefere compilar? <a href="https://github.com/AdanEinstein/copilot">O código está no GitHub</a>.</p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="placa rodape">
+  <div class="wrap">
+    <p>Copilot de reuniões, versão 0.1.0. Gratuito e de código aberto.</p>
+    <ul>
+      <li><a href="https://github.com/AdanEinstein/copilot">Código</a></li>
+      <li><a href="https://github.com/AdanEinstein/copilot/releases">Versões</a></li>
+      <li><a href="https://github.com/AdanEinstein/copilot/issues">Relatar um problema</a></li>
+    </ul>
+  </div>
+</footer>
+</body>
+</html>
