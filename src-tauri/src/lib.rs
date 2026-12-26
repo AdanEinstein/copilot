@@ -112,6 +112,8 @@ struct Status {
     state: &'static str,
     message: Option<String>,
     note: Option<String>,
+    /// Segundos gravados, sem contar pausas; 0 fora da gravação.
+    elapsed_secs: u64,
 }
 
 /// Transcrição durante a reunião: mais um assinante do barramento de áudio.
@@ -174,6 +176,8 @@ pub(crate) struct State {
     /// Pipeline, importação ou descarte em curso. Tome com `swap(true)` segurando
     /// `session` e solte em todo caminho de saída (veja `conclude`).
     busy: AtomicBool,
+    /// Posição atual no WAV do microfone, em segundos (o relógio para nas pausas).
+    recorded_secs: AtomicU64,
     status: Mutex<Status>,
     sidecar: Arc<Sidecar>,
     toggle: MenuItem<Wry>,
@@ -184,9 +188,13 @@ fn text(e: anyhow::Error) -> String {
     format!("{e:#}")
 }
 
+fn elapsed(st: &State, state: &str) -> u64 {
+    if matches!(state, "recording" | "paused") { st.recorded_secs.load(Relaxed) } else { 0 }
+}
+
 fn set_status(app: &AppHandle, state: &'static str, message: Option<String>, note: Option<String>) {
     let st = app.state::<State>();
-    let status = Status { state, message, note };
+    let status = Status { state, message, note, elapsed_secs: elapsed(&st, state) };
     *st.status.lock().unwrap() = status.clone();
     // Indicador visível enquanto grava: ícone e item da bandeja mudam.
     let recording = matches!(state, "recording" | "paused");
@@ -194,7 +202,11 @@ fn set_status(app: &AppHandle, state: &'static str, message: Option<String>, not
     if let Some(tray) = app.tray_by_id("main") {
         let icon = if recording { tauri::image::Image::from_bytes(include_bytes!("../icons/rec.png")).ok() } else { app.default_window_icon().cloned() };
         let _ = tray.set_icon(icon);
-        let _ = tray.set_tooltip(Some(if recording { "Copilot — gravando" } else { "Copilot" }));
+        let _ = tray.set_tooltip(Some(match state {
+            "recording" => "Copilot — gravando",
+            "paused" => "Copilot — pausado",
+            _ => "Copilot",
+        }));
     }
     let _ = app.emit("status", status);
 }
@@ -204,7 +216,7 @@ fn notice(app: &AppHandle, message: String) {
     let st = app.state::<State>();
     let status = {
         let mut status = st.status.lock().unwrap();
-        (status.message, status.note) = (Some(message), None);
+        (status.message, status.note, status.elapsed_secs) = (Some(message), None, elapsed(&st, status.state));
         status.clone()
     };
     let _ = app.emit("status", status);
@@ -261,9 +273,14 @@ fn start(app: &AppHandle) -> Result<()> {
     let writer = std::thread::spawn(move || audio::record_wav(wav_rx, &out).inspect_err(|_| dead.store(true, Relaxed)));
     let (meter, began, heard) = (app.clone(), Instant::now(), Arc::new(AtomicU64::new(0)));
     let loud = heard.clone();
+    st.recorded_secs.store(0, Relaxed);
     std::thread::spawn(move || {
+        let st = meter.state::<State>();
         let (mut peak, mut last) = ([0f32; 2], Instant::now());
         for chunk in level_rx {
+            if chunk.track == Track::Mic {
+                st.recorded_secs.store((chunk.start + chunk.samples.len() as u64) / RATE as u64, Relaxed);
+            }
             let rms = (chunk.samples.iter().map(|s| s * s).sum::<f32>() / chunk.samples.len().max(1) as f32).sqrt();
             if chunk.track == Track::System && rms > 0.01 {
                 loud.store(began.elapsed().as_millis() as u64, Relaxed);
@@ -302,7 +319,7 @@ fn start(app: &AppHandle) -> Result<()> {
     if watch && live.is_some() {
         let (app, dir, model, interval) = (app.clone(), dir.clone(), cfg.model_live.clone(), cfg.screen_interval_secs.max(5));
         let (screens, paused, stopped) = (screens.clone(), paused.clone(), stopped.clone());
-        std::thread::spawn(move || watch_screen(&app, &dir, began, interval, &model, &stopped, &paused, &screens));
+        std::thread::spawn(move || watch_screen(&app, &dir, interval, &model, &stopped, &paused, &screens));
     }
     *session = Some(Session { capture, dir, started, writer, live, actions: Arc::default(), screens, began, heard, paused, stopped });
     // Ainda com `session`: um "parar" logo em seguida não pode ter o status dele coberto por este.
@@ -342,8 +359,7 @@ fn watch_audio(app: &AppHandle, live: bool, errors: &AtomicU64, writer_dead: &At
 /// Contexto de tela: a cada intervalo captura a tela inteira e, só quando ela mudou,
 /// pede ao agente uma descrição curta. A nota guarda o texto; a imagem fica na pasta
 /// da sessão e some com o áudio bruto.
-#[allow(clippy::too_many_arguments)]
-fn watch_screen(app: &AppHandle, dir: &Path, began: Instant, interval: u64, model: &str, stopped: &AtomicBool, paused: &AtomicBool, screens: &Mutex<Vec<Screen>>) {
+fn watch_screen(app: &AppHandle, dir: &Path, interval: u64, model: &str, stopped: &AtomicBool, paused: &AtomicBool, screens: &Mutex<Vec<Screen>>) {
     // Só para o autoteste (build de debug): quadros prontos no lugar da captura real.
     let mut frames: Vec<PathBuf> = match std::env::var("COPILOT_SELFTEST_SCREEN_DIR") {
         Ok(d) if cfg!(debug_assertions) => std::fs::read_dir(d).map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default(),
@@ -371,7 +387,7 @@ fn watch_screen(app: &AppHandle, dir: &Path, began: Instant, interval: u64, mode
             };
             if last.as_ref().is_none_or(|before| screen::changed(before, &print)) {
                 last = Some(print);
-                let secs = began.elapsed().as_secs();
+                let secs = app.state::<State>().recorded_secs.load(Relaxed); // mesmo relógio das falas
                 match app.state::<State>().sidecar.call("screen.describe", json!({ "image": shot, "model": model })) {
                     Ok(reply) => {
                         let text = reply["text"].as_str().unwrap_or_default().trim().to_owned();
@@ -871,7 +887,9 @@ fn on_sidecar(app: &AppHandle, method: &str, params: Value) -> Result<Value> {
 
 #[tauri::command(async)]
 fn status(app: AppHandle) -> Status {
-    app.state::<State>().status.lock().unwrap().clone()
+    let st = app.state::<State>();
+    let status = st.status.lock().unwrap().clone();
+    Status { elapsed_secs: elapsed(&st, status.state), ..status }
 }
 
 #[tauri::command(async)]
@@ -1078,6 +1096,7 @@ fn setup(app: &AppHandle) -> Result<()> {
         store: Mutex::new(store),
         session: Mutex::new(None),
         busy: AtomicBool::new(false),
+        recorded_secs: AtomicU64::new(0),
         status: Mutex::new(Status { state: "idle", ..Default::default() }),
         sidecar,
         toggle,
