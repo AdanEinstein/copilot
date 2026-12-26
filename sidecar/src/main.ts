@@ -554,8 +554,10 @@ const handlers: Record<string, (p: Json) => Promise<any> | any> = {
   "live.suggest": (p) => liveSession(p.model).send(suggest(p)),
   "live.explain": async (p) => liveSession(p.model).send(await explain(p)),
   "live.followup": (p) => {
-    if (!live) throw new Error("não há ação ao vivo para continuar");
-    return liveSession(live.model).send(String(p.text));
+    // Sem passar por liveSession: trocar de sessão aqui perderia a ação que está sendo continuada.
+    if (!live || live.session.dead) throw new Error("não há ação ao vivo para continuar");
+    live.turns++;
+    return live.session.send(String(p.text));
   },
   "live.stop": () => {
     live?.session.close();
