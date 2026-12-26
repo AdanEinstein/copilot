@@ -1,8 +1,11 @@
 // Sidecar do agente: JSON Lines em stdin/stdout com o núcleo Rust.
 //
-//   Rust → sidecar:  hello · extract · chat.send · chat.interrupt · shutdown
-//   sidecar → Rust:  store.search · store.read · store.items   (ferramentas do agente)
-//   notificações:    chat.delta
+//   Rust → sidecar:  hello · extract · chat.send · chat.refresh · chat.interrupt · live.warm · live.suggest
+//                    live.explain · live.followup · live.stop · screen.describe · shutdown
+//   sidecar → Rust:  store.search · store.read · store.items   (memória das reuniões)
+//                    config.get · config.propose · config.undo · secret.request · capture.test
+//                    connectors.list · confirm
+//   notificações:    chat.delta · live.delta   (sidecar → Rust, sem resposta)
 //
 // stdout é só protocolo; diagnóstico vai para stderr. EOF no stdin encerra o processo.
 import { createSdkMcpServer, query, tool, type CanUseTool, type McpServerConfig, type Options, type Query, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
