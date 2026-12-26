@@ -197,7 +197,7 @@ fn guard(old: &Config, new: &mut Config) -> Result<()> {
     Ok(())
 }
 
-fn propose(app: &AppHandle,changes: &Map<String, Value>) -> Result<Value> {
+fn propose(app: &AppHandle, changes: &Map<String, Value>) -> Result<Value> {
     let build = |cfg: &Config| -> Result<Config> {
         let mut next = json!(cfg);
         for (key, value) in changes {
