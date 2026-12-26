@@ -43,6 +43,7 @@
   let config = $state<Config | null>(null);
   let glossary = $state("");
   let error = $state("");
+  let notice = $state(""); // aviso que não é erro; some no próximo comando ou status
   let asks = $state<Ask[]>([]);
   let secret = $state("");
   let importing = $state("");
@@ -60,7 +61,7 @@
   /// Roda um comando do núcleo e mostra o erro em vez de engolir.
   async function run<T>(cmd: string, args?: Record<string, unknown>): Promise<T | undefined> {
     try {
-      error = "";
+      error = notice = "";
       return await invoke<T>(cmd, args);
     } catch (e) {
       error = String(e);
@@ -70,6 +71,7 @@
   /// O núcleo sabe quanto já foi gravado; o contador da janela só preenche entre um status e outro.
   function applyStatus(s: Status) {
     status = s;
+    notice = "";
     if (typeof s.elapsed_secs === "number") elapsed = s.elapsed_secs;
   }
 
@@ -148,10 +150,11 @@
   async function saveConfig() {
     if (!config) return;
     config.glossary = glossary.split(",").map((s) => s.trim()).filter(Boolean);
-    await run("config_set", { config });
+    const warnings = await run<string[]>("config_set", { config });
     if (error) return; // mantém o formulário aberto com o erro visível
     config = null;
     await refresh();
+    if (warnings?.length) notice = `Ajustes salvos. Aviso: ${warnings.join("; ")}`;
   }
 
   // A confirmação de descarte não sobrevive à gravação nem fica armada esquecida.
@@ -246,8 +249,8 @@
     }}>Ajustes</button>
 </header>
 
-{#if error || status.message}
-  <p class={["banner", { error: !!error || status.state === "error" }]}>{error || status.message}</p>
+{#if error || notice || status.message}
+  <p class={["banner", { error: !!error || (!notice && status.state === "error") }]}>{error || notice || status.message}</p>
 {/if}
 
 <main>
@@ -367,16 +370,16 @@
       <label>Pasta das notas (pode ficar dentro do seu vault do Obsidian)<input bind:value={config.notes_dir} /></label>
       <label>Glossário, separado por vírgula (nomes, projetos e siglas que a transcrição erra)<input bind:value={glossary} /></label>
       <label>Modelo para extração e chat<input bind:value={config.model_quality} /></label>
-      <label>Modelo para ações ao vivo (Fase 2)<input bind:value={config.model_live} /></label>
+      <label>Modelo para ações ao vivo<input bind:value={config.model_live} /></label>
       <label>Modelo de transcrição<input bind:value={config.stt_model} /></label>
       <label>Apagar o áudio bruto depois de (dias)<input type="number" min="0" bind:value={config.audio_retention_days} /></label>
-      <label class="check"><input type="checkbox" bind:checked={config.live_transcription} /> Transcrever durante a reunião (necessário para sugerir resposta e explicar tela)</label>
+      <label class="check"><input type="checkbox" bind:checked={config.live_transcription} /> Transcrever durante a reunião (necessário para “Sugerir resposta” e “Explicar tela”)</label>
       <label class="check"><input type="checkbox" bind:checked={config.panel_hidden_from_share} /> Esconder o painel do compartilhamento de tela (Windows)</label>
-      <label class="check"><input type="checkbox" bind:checked={config.screen_context} /> Usar a tela como contexto: durante a gravação, captura a tela a cada intervalo e guarda só uma descrição em texto do que mudou</label>
+      <label class="check"><input type="checkbox" bind:checked={config.screen_context} disabled={!config.live_transcription} /> Usar a tela como contexto: durante a gravação, captura a tela a cada intervalo e guarda só uma descrição em texto do que mudou{config.live_transcription ? "" : " (precisa da transcrição durante a reunião)"}</label>
       <label>Intervalo entre capturas de tela (segundos)<input type="number" min="5" bind:value={config.screen_interval_secs} /></label>
       <label>Atalho: gravar e parar<input bind:value={config.hotkey_record} /></label>
-      <label>Atalho: sugerir resposta<input bind:value={config.hotkey_suggest} /></label>
-      <label>Atalho: explicar área da tela<input bind:value={config.hotkey_explain} /></label>
+      <label>Atalho: Sugerir resposta<input bind:value={config.hotkey_suggest} /></label>
+      <label>Atalho: Explicar tela<input bind:value={config.hotkey_explain} /></label>
       {#if error}<p class="error">{error}</p>{/if}
       <p>
         <button type="button" onclick={() => (config = null)}>Cancelar</button>
@@ -402,14 +405,14 @@
         <h2>{ask.title}</h2>
         {#each ask.lines as line}<p class="change">{line}</p>{/each}
         {#if ask.kind === "secret"}
-          <label>Este valor não aparece na conversa nem é enviado ao modelo<input type="password" autocomplete="off" bind:value={secret} use:focus /></label>
+          <label>Este valor não aparece na conversa nem é enviado ao modelo<input type="password" autocomplete="off" bind:value={secret} {@attach focus} /></label>
         {/if}
         {#if error}<p class="error">{error}</p>{/if}
         <p>
           {#if ask.kind === "secret"}
             <button type="button" onclick={() => answer(false)}>Cancelar</button>
           {:else}
-            <button type="button" onclick={() => answer(false)} use:focus>Cancelar</button>
+            <button type="button" onclick={() => answer(false)} {@attach focus}>Cancelar</button>
           {/if}
           {#if ask.allow_always}<button type="button" onclick={() => answer("always")}>Sempre permitir esta ferramenta</button>{/if}
           <button class="primary" disabled={ask.kind === "secret" && !secret}>{ask.kind === "secret" ? "Guardar" : "Confirmar"}</button>
