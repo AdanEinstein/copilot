@@ -349,3 +349,66 @@ pub fn remind(app: &AppHandle, today: &str) -> Result<()> {
     let body = if count == 1 { "1 item vence hoje ou está atrasado.".to_owned() } else { format!("{count} itens vencem hoje ou estão atrasados.") };
     app.notification().builder().title("Copilot — prazos").body(body).show().map_err(|e| anyhow!("notificação: {e}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stdio(name: &str, command: &str, args: &[&str]) -> Connector {
+        Connector { name: name.into(), kind: "stdio".into(), command: command.into(), args: args.iter().map(|a| a.to_string()).collect(), ..Default::default() }
+    }
+
+    fn with(connectors: Vec<Connector>, trusted: &[&str]) -> Config {
+        Config { connectors, trusted_tools: trusted.iter().map(|t| t.to_string()).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn diff_lists_show_additions_and_removals() {
+        let old = Config { glossary: vec!["fica".into(), "sai".into()], ..Default::default() };
+        let new = Config { glossary: vec!["fica".into(), "novo1".into(), "novo2".into()], ..Default::default() };
+        assert_eq!(diff(&old, &new), ["glossary: + novo1, + novo2, − sai"]);
+        let reordered = Config { glossary: vec!["sai".into(), "fica".into()], ..Default::default() };
+        assert_eq!(diff(&old, &reordered).len(), 1, "mudança só de ordem também aparece");
+        assert!(diff(&old, &old).is_empty());
+    }
+
+    #[test]
+    fn diff_connectors_show_full_command() {
+        let mut c = stdio("jira", "bunx", &["servidor", "--flag"]);
+        c.env.insert("TOKEN".into(), "nome-no-cofre".into());
+        let (none, one) = (with(vec![], &[]), with(vec![c], &[]));
+        assert_eq!(diff(&none, &one), ["conector novo \"jira\" (stdio): bunx servidor --flag · segredos: TOKEN"]);
+        assert_eq!(diff(&one, &none), ["conector removido \"jira\""]);
+        let changed = diff(&one, &with(vec![stdio("jira", "outro", &["--x"])], &[]));
+        assert_eq!(changed.len(), 1);
+        assert!(changed[0].starts_with("conector alterado \"jira\":") && changed[0].contains("outro --x"), "{changed:?}");
+    }
+
+    #[test]
+    fn guard_rejects_reserved_and_malformed_names() {
+        let old = Config::default();
+        for name in ["app", "memoria", "a__b", "", "com espaço"] {
+            assert!(guard(&old, &mut with(vec![stdio(name, "x", &[])], &[])).is_err(), "{name:?}");
+        }
+        assert!(guard(&old, &mut with(vec![stdio("azure-devops_1", "x", &[])], &[])).is_ok());
+        assert!(guard(&old, &mut with(vec![stdio("jira", "x", &[]), stdio("jira", "y", &[])], &[])).is_err(), "repetido");
+    }
+
+    #[test]
+    fn guard_rejects_new_trusted_tools_but_allows_removal() {
+        let old = with(vec![], &["mcp__a__x", "mcp__a__y"]);
+        assert!(guard(&old, &mut with(vec![], &["mcp__a__x", "mcp__a__z"])).is_err());
+        let mut fewer = with(vec![], &["mcp__a__x"]);
+        guard(&old, &mut fewer).unwrap();
+        assert_eq!(fewer.trusted_tools, ["mcp__a__x"]);
+    }
+
+    #[test]
+    fn guard_prunes_trusted_tools_of_changed_connector() {
+        let trusted = ["mcp__muda__x", "mcp__some__x", "mcp__fica__x"];
+        let old = with(vec![stdio("muda", "a", &[]), stdio("some", "a", &[]), stdio("fica", "a", &[])], &trusted);
+        let mut new = with(vec![stdio("muda", "b", &[]), stdio("fica", "a", &[])], &trusted);
+        guard(&old, &mut new).unwrap();
+        assert_eq!(new.trusted_tools, ["mcp__fica__x"]);
+    }
+}
