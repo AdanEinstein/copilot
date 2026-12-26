@@ -11,7 +11,7 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
 import { z } from "zod";
-import { connectorNameProblem, isReadOnlyTool } from "./rules";
+import { connectorNameProblem, isReadOnlyTool, olderThan } from "./rules";
 
 const PROTOCOL = 1;
 const DEFAULT_MODEL = "claude-opus-5-6";
@@ -87,6 +87,24 @@ function claudePath(): string | undefined {
   const found = Bun.which("claude") ?? [join(homedir(), ".local", "bin", exe), join(homedir(), ".claude", "local", exe)].find(existsSync);
   if (!found) throw new Error("Claude CLI não encontrado. Instale o Claude Code e faça login com `claude` antes de usar o copiloto.");
   return found;
+}
+
+/// O SDK 0.3.358 entrega conectores externos só a partir desta versão (`mcpServersDelivery` no
+/// sdk.d.ts); com um CLI mais antigo, a conversa inteira falha ao iniciar.
+const MIN_CLI_FOR_CONNECTORS = "2.1.326";
+let cliVersion: string | null | undefined;
+/// Versão do `claude` instalado ("" se não deu para ler); null em desenvolvimento, que usa o binário do SDK.
+// ponytail: lida uma vez por execução; atualizar o CLI pede reabrir o app.
+function installedCliVersion(): string | null {
+  if (cliVersion !== undefined) return cliVersion;
+  const path = claudePath();
+  if (!path) return (cliVersion = null);
+  try {
+    const run = Bun.spawnSync([path, "--version"], { env: cleanEnv(), stdin: "ignore", stderr: "ignore", timeout: 10_000 });
+    return (cliVersion = run.success ? run.stdout.toString().trim() : "");
+  } catch {
+    return (cliVersion = "");
+  }
 }
 
 const base = (model?: string): Options => ({
@@ -344,7 +362,7 @@ function claudeCodeServers(): Record<string, McpServerConfig> {
 async function externalServers() {
   const cfg = await callRust("connectors.list", {});
   const installed = claudeCodeServers();
-  const servers: Record<string, McpServerConfig> = {};
+  let servers: Record<string, McpServerConfig> = {};
   const problems: string[] = [];
   for (const c of cfg.connectors as Json[]) {
     // Um conector chamado `app` ou `memoria` tomaria o lugar do servidor interno, liberado por nome.
@@ -360,6 +378,11 @@ async function externalServers() {
     } else if (c.kind === "http") servers[c.name] = { type: "http", url: c.url, headers: c.headers };
     else if (c.kind === "stdio") servers[c.name] = { type: "stdio", command: c.command, args: c.args, env: { ...cleanEnv(), ...c.env } };
     else problems.push(`${c.name}: tipo de conector desconhecido (${c.kind})`);
+  }
+  const version = Object.keys(servers).length ? installedCliVersion() : null;
+  if (version !== null && olderThan(version, MIN_CLI_FOR_CONNECTORS)) {
+    servers = {}; // o chat segue sem conectores, e connector_status diz o motivo
+    problems.push(`O Claude Code instalado (${version || "versão desconhecida"}) é antigo demais para conectores: precisa da ${MIN_CLI_FOR_CONNECTORS} ou mais nova. Atualize com \`claude update\` e reabra o app.`);
   }
   return { servers, problems, claude: Boolean(cfg.claude_connectors) };
 }
