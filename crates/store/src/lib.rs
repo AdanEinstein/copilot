@@ -390,15 +390,53 @@ impl Store {
         Ok(())
     }
 
-    /// Grava a nota em `Reuniões/` e indexa. Devolve o caminho relativo.
+    /// Grava a nota em `Reuniões/` e indexa, sem nunca sobrescrever outra. Devolve o caminho relativo.
     pub fn save(&self, note: &Note) -> Result<String> {
-        let title: String = note.title.chars().filter(|c| !r#"/\:*?"<>|#^[]"#.contains(*c)).collect();
-        let rel = format!("Reuniões/{} {} {}.md", note.date, note.start.replace(':', ""), title.trim());
-        let path = self.dir.join(&rel);
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        std::fs::write(&path, note.to_markdown())?;
+        let rel = self.free_name(&file_base(note));
+        self.write(&rel, note)?;
         self.sync()?;
         Ok(rel)
+    }
+
+    /// Regrava a nota `old`. Se o título mudou, o arquivo muda de nome; a antiga só é
+    /// removida depois de a nova estar gravada.
+    pub fn replace(&self, old: &str, note: &Note) -> Result<String> {
+        check_path(old)?;
+        let base = file_base(note);
+        // `old` com sufixo ` (N)` já é um nome desta nota: não muda de lugar.
+        let keep = old.strip_prefix(&base).is_some_and(|rest| {
+            rest == ".md" || rest.strip_prefix(" (").and_then(|r| r.strip_suffix(").md")).is_some_and(|n| n.parse::<u32>().is_ok())
+        });
+        let rel = if keep { old.to_string() } else { self.free_name(&base) };
+        self.write(&rel, note)?;
+        if !keep
+            && let Err(e) = std::fs::remove_file(self.dir.join(old))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e).with_context(|| format!("removendo {old}"));
+        }
+        self.sync()?;
+        Ok(rel)
+    }
+
+    /// Primeiro nome livre: `base.md`, `base (2).md`, `base (3).md`…
+    fn free_name(&self, base: &str) -> String {
+        let mut rel = format!("{base}.md");
+        let mut n = 2;
+        while self.dir.join(&rel).exists() {
+            rel = format!("{base} ({n}).md");
+            n += 1;
+        }
+        rel
+    }
+
+    /// Temporário + rename: a nota nunca fica pela metade.
+    fn write(&self, rel: &str, note: &Note) -> Result<()> {
+        let path = self.dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        let tmp = path.with_extension("md.tmp");
+        std::fs::write(&tmp, note.to_markdown())?;
+        std::fs::rename(&tmp, &path).with_context(|| format!("gravando {rel}"))
     }
 
     /// Busca textual (BM25, sem diferenciar acentos) em falas, resumos e itens.
@@ -492,6 +530,12 @@ impl Store {
     pub fn dir(&self) -> &Path {
         &self.dir
     }
+}
+
+/// Caminho relativo da nota, sem a extensão.
+fn file_base(note: &Note) -> String {
+    let title: String = note.title.chars().filter(|c| !c.is_control() && !r#"/\:*?"<>|#^[]"#.contains(*c)).take(120).collect();
+    format!("Reuniões/{} {} {}", note.date, note.start.replace(':', ""), title.trim())
 }
 
 /// `path` vem de fora (modelo, interface): só nota `.md` relativa, dentro da pasta de notas.
@@ -621,6 +665,29 @@ mod tests {
         note.items[3].sources = vec![]; // sem origem
         let bad = note.reject_unsourced();
         assert_eq!((bad.len(), note.items.len()), (2, 2));
+    }
+
+    #[test]
+    fn save_never_overwrites_and_replace_renames() {
+        let dir = temp();
+        let vault = dir.join("vault");
+        let store = Store::open(&vault, &dir.join("data/index.sqlite")).unwrap();
+        let a = store.save(&sample()).unwrap();
+        let b = store.save(&sample()).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(store.list().unwrap().len(), 2);
+
+        let renamed = Note { title: "Outro título".into(), ..sample() };
+        let c = store.replace(&a, &renamed).unwrap();
+        assert!(!vault.join(&a).exists() && vault.join(&c).exists());
+
+        // `a` ficou livre, mas `b` continua onde está.
+        assert_eq!(store.replace(&b, &sample()).unwrap(), b);
+        assert!(!vault.join(&a).exists());
+        assert_eq!(store.list().unwrap().len(), 2);
+        // Nenhum temporário sobra.
+        assert!(std::fs::read_dir(vault.join("Reuniões")).unwrap().all(|e| e.unwrap().path().extension().is_some_and(|x| x == "md")));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
