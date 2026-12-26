@@ -38,6 +38,7 @@
   let current = $state<{ path: string; note: Note } | null>(null);
   let highlight = $state<number | null>(null);
   let chat = $state<Message[]>([]);
+  let messages = $state<HTMLElement>();
   let draft = $state("");
   let busy = $state(false);
   let config = $state<Config | null>(null);
@@ -126,8 +127,8 @@
     const last = chat[chat.length - 1];
     if (reply) {
       last.text = reply.text;
-      last.meta = `primeiro token ${reply.ttft_ms ?? "?"} ms · total ${reply.duration_ms} ms`;
-    } else last.text ||= "Não consegui responder agora.";
+      if (import.meta.env.DEV) last.meta = `primeiro token ${reply.ttft_ms ?? "?"} ms · total ${reply.duration_ms} ms`;
+    } else last.text = last.text ? `${last.text}\n(resposta interrompida)` : "Não consegui responder agora.";
     busy = false;
   }
 
@@ -165,6 +166,13 @@
     if (!discarding) return;
     const timer = setTimeout(() => (discarding = false), 5000);
     return () => clearTimeout(timer);
+  });
+
+  // Acompanha o texto novo do chat, medindo antes de o DOM mudar; quem subiu para reler fica onde está.
+  $effect.pre(() => {
+    void chat[chat.length - 1]?.text;
+    if (!messages || messages.scrollHeight - messages.scrollTop - messages.clientHeight > 80) return;
+    tick().then(() => messages?.scrollTo(0, messages.scrollHeight));
   });
 
   onMount(() => {
@@ -329,7 +337,7 @@
 
   <aside>
     <h2>Copiloto <button class="mini" disabled={busy} onclick={() => send("briefing")}>Briefing de hoje</button></h2>
-    <div class="messages">
+    <div class="messages" bind:this={messages}>
       {#each chat as m}
         <div class="msg {m.role}">
           {#each parts(m.text) as p}
@@ -352,6 +360,7 @@
       }}
     >
       <input bind:value={draft} disabled={asks.length > 0} placeholder="Pergunte ou peça uma configuração" aria-label="Pergunta ao copiloto" />
+      {#if busy}<button type="button" onclick={() => run("chat_interrupt")}>Parar</button>{/if}
       <button class="primary" disabled={busy || !draft.trim()}>Enviar</button>
     </form>
   </aside>
