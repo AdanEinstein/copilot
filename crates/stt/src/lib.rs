@@ -59,6 +59,17 @@ pub fn is_ready(models: &Path, model: &str) -> bool {
     check_model(model).is_ok() && models.join(dir).exists() && models.join(VAD).exists()
 }
 
+/// Baixa o modelo e o VAD que faltarem, sem carregar nada: o app adianta o download antes da primeira gravação.
+pub fn prepare(models: &Path, model: &str) -> Result<()> {
+    check_model(model)?;
+    let dir = match model.strip_prefix("whisper-") {
+        Some(size) => format!("sherpa-onnx-whisper-{size}"),
+        None => PARAKEET.into(),
+    };
+    fetch(models, &format!("{dir}.tar.bz2"))?;
+    fetch(models, VAD)
+}
+
 pub struct Transcriber {
     recognizer: OfflineRecognizer,
     vad: VadModelConfig,
@@ -219,6 +230,12 @@ fn unpack(models: &Path, archive: &Path, dir_name: &str) -> Result<()> {
 }
 
 fn sh(cmd: &mut Command) -> Result<()> {
+    // O app não tem console no Windows: sem isto, o `curl` deixa um terminal aberto o download inteiro.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
     let status = cmd.status().with_context(|| format!("executando {cmd:?}"))?;
     if !status.success() {
         bail!("{cmd:?} falhou: {status}");

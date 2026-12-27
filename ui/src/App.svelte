@@ -41,13 +41,25 @@
     ["Eu", "Nível do microfone (Eu)"],
     ["Outros", "Nível do áudio do sistema (Outros)"],
   ];
-  const STT = ["parakeet", "whisper-small", "whisper-turbo"]; // os nomes que o núcleo aceita
+  // Os nomes que o núcleo aceita, com o que muda para quem escolhe.
+  const STT = [
+    ["parakeet", "Parakeet: rápido, detecta o idioma sozinho"],
+    ["whisper-small", "Whisper small: sempre em português, mais leve"],
+    ["whisper-turbo", "Whisper turbo: sempre em português, mais preciso e mais lento"],
+  ];
+  const MODEL_FIELDS = [
+    ["Modelo das notas e do chat", "model_quality"],
+    ["Modelo das ações ao vivo", "model_live"],
+  ] as const;
   const MODELS = ["claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"]; // sugestões: o campo aceita outro nome
   const EXAMPLES = ["O que preciso entregar esta semana?", "O que ficou decidido sobre o deploy?"];
   const ARM_MS = 10000; // quanto uma confirmação fica armada
 
   let status = $state<Status>({ state: "idle", message: null, note: null });
-  let levels = $state([0, 0]);
+  const BARS = 28; // medidas de 150 ms à vista: uns 4 s de fala
+  const still = () => [Array<number>(BARS).fill(0), Array<number>(BARS).fill(0)];
+  let wave = $state(still()); // nível recente de cada trilha, o mais novo por último
+  const strips: HTMLElement[] = [];
   let elapsed = $state(0);
   let notes = $state<Meta[]>([]);
   let unreadable = $state(false); // a pasta das notas não abriu: diferente de vazia
@@ -307,6 +319,10 @@
   $effect(() => {
     if (!recording && armed === "discard") armed = "";
   });
+  // A onda de uma gravação não aparece na seguinte.
+  $effect(() => {
+    if (!recording) wave = still();
+  });
   $effect(() => {
     if (!armed) return;
     const timer = setTimeout(disarm, ARM_MS);
@@ -353,7 +369,12 @@
           if (current?.path === note) notice = `Nota pronta: ${current.note.title}`;
         }
       }),
-      listen<number[]>("levels", (e) => (levels = e.payload)),
+      listen<number[]>("levels", (e) => {
+        if (status.state !== "recording") return; // em pausa a onda fica parada
+        wave = wave.map((w, i) => [...w.slice(1), Math.min(1, e.payload[i] * 8)]);
+        // A fita desliza um passo em vez de saltar; quem pediu menos movimento vê só o passo.
+        if (!matchMedia("(prefers-reduced-motion: reduce)").matches) for (const s of strips) s?.animate({ transform: ["translateX(3px)", "none"] }, 150);
+      }),
       listen<Ask>("ask", (e) => asks.some((a) => a.id === e.payload.id) || asks.push(e.payload)),
       listen<{ id: number }>("ask-expired", (e) => {
         if (asks[0]?.id === e.payload.id) secret = "";
@@ -417,9 +438,12 @@
     <span class={["dot", paused ? "paused" : "live"]} aria-hidden="true"></span>
     <strong>{LABEL[status.state]}</strong>
     <span class="timer">{clock(elapsed)}</span>
-    <div class="levels">
+    <div class={["levels", { paused }]}>
       {#each LEVELS as [who, label], i}
-        <div class="level"><span aria-hidden="true">{who}</span><meter aria-label={label} title={label} value={Math.min(1, levels[i] * 8)}></meter></div>
+        <div class="level" role="meter" aria-label={label} title={label} aria-valuemin="0" aria-valuemax="1" aria-valuenow={+wave[i][BARS - 1].toFixed(2)}>
+          <span aria-hidden="true">{who}</span>
+          <div class="wave"><div bind:this={strips[i]}>{#each wave[i] as v}<i style:height="{v * 100}%"></i>{/each}</div></div>
+        </div>
       {/each}
     </div>
     <!-- Em pausa, a ação que importa é voltar a gravar. -->
@@ -518,7 +542,7 @@
         }}
       >
         <h2>Importar gravação</h2>
-        <button type="button" disabled={recording || working || sending} onclick={pick}>Escolher arquivo…</button>
+        <button type="button" class="pick" disabled={recording || working || sending} onclick={pick}>Escolher arquivo…</button>
         <input bind:value={importing} placeholder="ou cole o caminho do arquivo" aria-label="Caminho do arquivo de áudio ou vídeo" />
         {#if importing.trim()}<button disabled={recording || working || sending}>Importar</button>{/if}
       </form>
@@ -682,17 +706,19 @@
         {/if}
         <details>
           <summary>Modelos</summary>
-          <label class="field"><span>Modelo das notas e do chat</span><input list="models" bind:value={config.model_quality} /></label>
-          <label class="field"><span>Modelo das ações ao vivo</span><input list="models" bind:value={config.model_live} /></label>
+          {#each MODEL_FIELDS as [label, key]}
+            <label class="field"><span>{label}</span><input bind:value={config[key]} /></label>
+            <div class="picks" role="group" aria-label="Sugestões para {label}">
+              {#each MODELS as m}<button type="button" class="small" aria-pressed={config[key] === m} onclick={() => config && (config[key] = m)}>{m}</button>{/each}
+            </div>
+          {/each}
           <label class="field">
             <span>Modelo de transcrição</span>
             <select bind:value={config.stt_model}>
-              {#each STT as m}<option>{m}</option>{/each}
+              {#each STT as [m, label]}<option value={m}>{label}</option>{/each}
             </select>
+            <small>O Parakeet às vezes escreve em inglês o que foi dito em português. Trocar de modelo baixa o novo.</small>
           </label>
-          <datalist id="models">
-            {#each MODELS as m}<option value={m}></option>{/each}
-          </datalist>
         </details>
       </div>
       {#if error}<p class="error" role="alert">{error}</p>{/if}

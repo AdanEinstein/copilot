@@ -231,6 +231,35 @@ fn set_status(app: &AppHandle, state: &'static str, message: Option<String>, not
     let _ = app.emit("status", status);
 }
 
+/// Adianta o download do modelo de transcrição para a abertura do app e a troca de modelo nos ajustes,
+/// em vez da primeira gravação. Se falhar (sem rede), a gravação tenta de novo e avisa como antes.
+fn warm_model(app: &AppHandle) {
+    let st = app.state::<State>();
+    let (models, model) = (st.models.clone(), st.cfg.lock().unwrap().stt_model.clone());
+    if stt::is_ready(&models, &model) {
+        return;
+    }
+    // Não cobre os problemas da abertura nem um erro à vista.
+    if st.status.lock().unwrap().message.is_none() {
+        notice(app, "Baixando o modelo de transcrição (~640 MB) em segundo plano. Já dá para gravar; as falas aparecem quando o download terminar.".into());
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let done = match stt::prepare(&models, &model) {
+            Ok(()) => "Modelo de transcrição pronto.".to_string(),
+            Err(e) => {
+                log(&format!("download do modelo de transcrição: {e:#}"));
+                format!("Não consegui baixar o modelo de transcrição: {e:#}. A próxima gravação tenta de novo.")
+            }
+        };
+        // Só troca um aviso de download: não cobre um erro nem o status de outra fase.
+        let ours = app.state::<State>().status.lock().unwrap().message.as_deref().is_some_and(|m| m.starts_with("Baixando o modelo"));
+        if ours {
+            notice(&app, done);
+        }
+    });
+}
+
 /// Mostra um aviso sem trocar o estado: quem avisa não sabe se a gravação já mudou de fase.
 fn notice(app: &AppHandle, message: String) {
     let st = app.state::<State>();
@@ -778,7 +807,13 @@ fn import_pick(app: AppHandle) -> Cmd<Option<String>> {
 fn convert(path: &str, dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     // ponytail: o ffmpeg do sistema faz a conversão; sem ele, só o que já gravamos aqui.
-    let converted = std::process::Command::new("ffmpeg")
+    let mut ffmpeg = std::process::Command::new("ffmpeg");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        ffmpeg.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: sem janela de console piscando
+    }
+    let converted = ffmpeg
         .args(["-loglevel", "error", "-y", "-i", path, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
         .arg(dir.join(Track::System.file()))
         .status();
@@ -1204,6 +1239,7 @@ pub(crate) fn apply_config(app: &AppHandle, mut config: Config) -> Result<Vec<St
     std::fs::rename(&tmp, &st.config_file)?;
     *st.store.lock().unwrap() = store;
     *st.cfg.lock().unwrap() = config.clone();
+    warm_model(app); // modelo trocado: baixa agora, não na próxima gravação
     // Conectores podem ter mudado: o agente recarrega na conversa em andamento.
     if st.sidecar.running() {
         let sidecar = st.sidecar.clone();
@@ -1526,6 +1562,7 @@ fn setup(app: &AppHandle) -> Result<()> {
     for problem in register_hotkeys(app, &hotkeys) {
         log(&problem);
     }
+    warm_model(app);
 
     // Lembrete de prazos: ao abrir e depois a cada hora, no máximo um aviso por dia.
     // A limpeza do áudio vai junto: o app pode passar semanas aberto na bandeja.

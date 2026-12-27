@@ -50,6 +50,11 @@ body {
   display: none !important;
 }
 
+/* Barra de rolagem fina e sem setas (a largura não é herdada, a cor é). */
+* {
+  scrollbar-width: thin;
+}
+
 /* Só para leitor de tela. */
 .sr-only {
   position: absolute;
@@ -147,8 +152,30 @@ button.record .dot {
   background: light-dark(var(--accent), #dc2626);
 }
 
-button[aria-expanded="true"] {
+button[aria-expanded="true"],
+button[aria-pressed="true"] {
   background: var(--select);
+}
+
+button[aria-pressed="true"] {
+  border-color: var(--text);
+}
+
+/* Escolher arquivo: ocupa a linha, com a seta de "trazer para cá" (na cor do texto, via máscara). */
+button.pick {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  width: 100%;
+}
+
+button.pick::before {
+  content: "";
+  width: 14px;
+  height: 14px;
+  background: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14' fill='none' stroke='%23000' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M7 9.5v-7m-3 3 3-3 3 3M2.5 9.5v2h9v-2'/%3E%3C/svg%3E") center / contain no-repeat;
 }
 
 /* Par "Manter" + ação: os dois entram no fluxo de quem os contém, no lugar do gatilho. */
@@ -164,13 +191,135 @@ select {
   border: 1px solid var(--edge);
   border-radius: 6px;
   background: var(--panel);
+  transition: border-color 0.12s ease-out;
 }
 
+input:hover:not(:disabled),
+textarea:hover:not(:disabled),
+select:hover:not(:disabled) {
+  border-color: var(--text);
+}
+
+/* Em campo, o anel de foco fica em cima da borda, não solto em volta. */
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline-offset: -1px;
+}
+
+/* Os ícones abaixo vão em `data:`, que não lê variável: um cinza só, com 3:1 ou mais nos dois temas. */
+
+/* Seta própria: a nativa muda de cara em cada sistema. */
+select {
+  appearance: none;
+  padding-right: 30px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23808387' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3 4.5 3 3 3-3'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  background-size: 12px;
+  cursor: pointer;
+}
+
+/* Onde o motor deixa (WebView2, o do Windows), a lista aberta também é nossa; nos outros fica a do sistema. */
+@supports (appearance: base-select) {
+  select,
+  ::picker(select) {
+    appearance: base-select;
+  }
+
+  select::picker-icon {
+    display: none;
+  }
+
+  ::picker(select) {
+    margin-top: 4px;
+    padding: 4px;
+    border: 1px solid var(--edge);
+    border-radius: 8px;
+    background: var(--panel);
+    box-shadow: 0 8px 24px rgb(0 0 0 / 0.25);
+  }
+
+  option {
+    padding: 6px 9px;
+    border-radius: 5px;
+    cursor: pointer;
+  }
+
+  option:hover,
+  option:focus-visible {
+    background: var(--hover);
+  }
+
+  option:checked {
+    background: var(--select);
+  }
+
+  option::checkmark {
+    display: none;
+  }
+}
+
+/* Caixa própria: marcada, é o coral da marca com o visto em branco. */
 input[type="checkbox"] {
+  appearance: none;
   flex: none;
   width: 16px;
   height: 16px;
   margin: 0;
+  padding: 0;
+  border-radius: 4px;
+  background: var(--panel) center / 12px no-repeat;
+  cursor: pointer;
+  transition:
+    border-color 0.12s ease-out,
+    background-color 0.12s ease-out;
+}
+
+input[type="checkbox"]:checked {
+  border-color: var(--accent);
+  background-color: var(--accent);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23fff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m2.5 6.5 2.5 2.5 4.5-5'/%3E%3C/svg%3E");
+}
+
+input[type="checkbox"]:disabled {
+  cursor: default;
+}
+
+/* Sem as setinhas do sistema: digita-se o número, e as setas do teclado seguem valendo. */
+input[type="number"] {
+  width: 96px;
+  appearance: textfield;
+  font-variant-numeric: tabular-nums;
+}
+
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  appearance: none;
+  margin: 0;
+}
+
+/* Busca: lupa à esquerda e um "limpar" nosso no lugar do do sistema. */
+input[type="search"] {
+  appearance: none;
+  padding-left: 30px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14' fill='none' stroke='%23808387' stroke-width='1.6' stroke-linecap='round'%3E%3Ccircle cx='6' cy='6' r='4'/%3E%3Cpath d='m9.2 9.2 3 3'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: 9px center;
+  background-size: 14px;
+}
+
+input[type="search"]::-webkit-search-decoration {
+  appearance: none;
+}
+
+input[type="search"]::-webkit-search-cancel-button {
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  background: var(--muted);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23000' stroke-width='1.6' stroke-linecap='round'%3E%3Cpath d='m3 3 6 6m0-6-6 6'/%3E%3C/svg%3E") center / 12px no-repeat;
+  cursor: pointer;
 }
 
 ::placeholder {
@@ -247,9 +396,10 @@ header {
   font-variant-numeric: tabular-nums;
 }
 
+/* Uma onda só, espelhada: Eu cresce para cima, Outros para baixo. */
 .levels {
   display: grid;
-  gap: 3px;
+  gap: 2px;
   font-size: 12px;
   line-height: 1;
   color: var(--muted);
@@ -265,9 +415,40 @@ header {
   width: 42px;
 }
 
-.level meter {
-  width: 72px;
-  height: 8px;
+.levels.paused {
+  opacity: 0.5;
+}
+
+/* 28 barras de 2px com 1px entre elas; o passado some à esquerda. */
+.wave {
+  width: 83px;
+  height: 12px;
+  overflow: hidden;
+  mask-image: linear-gradient(to right, transparent, #000 60%);
+}
+
+.wave div {
+  display: flex;
+  justify-content: flex-end;
+  align-items: flex-end;
+  gap: 1px;
+  height: 100%;
+}
+
+.level + .level .wave div {
+  align-items: flex-start;
+}
+
+.wave i {
+  flex: none;
+  width: 2px;
+  min-height: 2px;
+  border-radius: 1px;
+  background: var(--text);
+}
+
+.level + .level i {
+  background: var(--muted);
 }
 
 .state,
@@ -666,8 +847,38 @@ summary {
   margin: 0 0 8px;
 }
 
+/* Seta própria no lugar do triângulo do sistema; gira ao abrir. */
 summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  list-style: none;
   cursor: pointer;
+}
+
+summary::-webkit-details-marker {
+  display: none;
+}
+
+summary::before {
+  content: "";
+  width: 10px;
+  height: 10px;
+  background: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23000' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4.5 3 3 3-3 3'/%3E%3C/svg%3E") center / contain no-repeat;
+  transition: rotate 0.12s ease-out;
+}
+
+details[open] > summary::before {
+  rotate: 90deg;
+}
+
+/* Sugestões de um campo livre: um toque preenche, e a escolhida fica marcada. */
+.picks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: -4px 0 12px;
 }
 
 .field {
@@ -789,8 +1000,8 @@ summary {
     display: none;
   }
 
-  .level meter {
-    width: 44px;
+  .wave {
+    width: 41px;
   }
 
   header.deciding .aux {
@@ -810,7 +1021,11 @@ summary {
   }
 
   button,
-  dialog {
+  dialog,
+  input,
+  textarea,
+  select,
+  summary::before {
     transition: none;
   }
 }

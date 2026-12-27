@@ -45,6 +45,7 @@ Desvios em relação ao texto abaixo, decididos durante a implementação:
 
 - **Sem `rubato`**: o resample para 16 kHz é um FIR + interpolação linear de ~40 linhas na crate `audio`, com teste. Uma dependência (e três transitivas) a menos.
 - **Descartar não espera a transcrição ao vivo**: a thread dela é marcada, larga o áudio que falta e termina sozinha. Antes o descarte esperava o download do modelo no primeiro uso (medido com download simulado de 20 s: 16,4 s → 0,17 s). O download é um por vez (trava em `stt::fetch`), para a gravação seguinte não disputar o mesmo arquivo.
+- **O modelo de transcrição baixa ao abrir o app** (e ao trocar de modelo nos ajustes), em segundo plano, em vez de na primeira gravação (2026-12-26). Sem rede, a gravação tenta de novo como antes. No Windows, `curl`, `tar` e `ffmpeg` rodam sem janela de console: o `curl` deixava um terminal aberto o download inteiro.
 - **Pausar para o relógio** da sessão, em vez de avançá-lo: os timestamps da nota batem com a posição no WAV.
 - **Pausa mínima do VAD em 0,8 s** (era 0,4 s): trechos maiores corrigiram erros em palavras isoladas. Custa ~0,4 s de atraso no modo ao vivo.
 - **`[profile.dev.package."*"] opt-level = 2` saiu**: levou o build limpo a 8min37s. Só a crate `audio` é otimizada em debug.
