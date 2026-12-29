@@ -950,6 +950,34 @@ fn note_move(app: AppHandle, path: String, folder: String) -> Cmd<String> {
     st.store.lock().unwrap().move_to(&path, &folder).map_err(text)
 }
 
+/// Pastas de reuniões, inclusive as vazias, relativas a `Reuniões/`.
+#[tauri::command(async)]
+fn folders_list(app: AppHandle) -> Vec<String> {
+    app.state::<State>().store.lock().unwrap().folders()
+}
+
+#[tauri::command(async)]
+fn folder_create(app: AppHandle, folder: String) -> Cmd<String> {
+    app.state::<State>().store.lock().unwrap().folder_create(&folder).map_err(text)
+}
+
+/// Troca o nome da pasta; `name` é só o nome, sem o caminho. Devolve o caminho novo.
+#[tauri::command(async)]
+fn folder_rename(app: AppHandle, folder: String, name: String) -> Cmd<String> {
+    let st = app.state::<State>();
+    // Mesmo motivo de `note_move`: a nota em andamento pode estar nesta pasta.
+    if st.busy.load(Relaxed) {
+        return Err("espere a nota em andamento ficar pronta para renomear a pasta".into());
+    }
+    st.store.lock().unwrap().folder_rename(&folder, &name).map_err(text)
+}
+
+/// Só apaga pasta vazia.
+#[tauri::command(async)]
+fn folder_delete(app: AppHandle, folder: String) -> Cmd<()> {
+    app.state::<State>().store.lock().unwrap().folder_delete(&folder).map_err(text)
+}
+
 /// Resultado da busca na lista de notas. `block` só existe quando o trecho é uma fala.
 #[derive(Debug, PartialEq, Serialize)]
 struct SearchHit {
@@ -1794,6 +1822,10 @@ pub fn run() {
             item_set_done,
             note_get,
             note_move,
+            folders_list,
+            folder_create,
+            folder_rename,
+            folder_delete,
             note_reextract,
             note_open,
             update_check,

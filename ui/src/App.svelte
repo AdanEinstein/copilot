@@ -64,6 +64,10 @@
   let notes = $state<Meta[]>([]);
   let expanded = $state<string[]>(JSON.parse(localStorage.getItem("pastas") ?? "[]")); // pastas abertas na lista: sobrevivem à janela fechada
   let picked = $state<string[] | null>(null); // reuniões marcadas para copiar; null: fora do modo de seleção
+  let dragging = $state<string | null>(null); // reunião sendo arrastada na lista
+  let over = $state<string | null>(null); // pasta sob o arrasto; "" é fora das pastas
+  let onDisk = $state<string[]>([]); // pastas de `Reuniões/`, inclusive as vazias
+  let naming = $state<{ parent: string; old: string; name: string } | null>(null); // nome de pasta sendo digitado na lista; `old` vazia: pasta nova
   let moving = $state(false); // o formulário de pasta da nota aberta
   let folder = $state(""); // pasta digitada nele
   let unreadable = $state(false); // a pasta das notas não abriu: diferente de vazia
@@ -77,6 +81,7 @@
   let messages = $state<HTMLElement>();
   let chatOpen = $state<boolean | null>(null); // null: o Copiloto segue a largura da janela
   let innerWidth = $state(1180);
+  let widths = $state<{ nav?: number; chat?: number }>(JSON.parse(localStorage.getItem("larguras") ?? "{}")); // colunas ajustadas à mão; sem valor, a largura acompanha a janela
   let draft = $state("");
   let busy = $state(false);
   let config = $state<Config | null>(null);
@@ -99,7 +104,14 @@
 
   const recording = $derived(status.state === "recording" || status.state === "paused");
   const working = $derived(["transcribing", "extracting", "discarding"].includes(status.state));
+  const movable = $derived(!working && !reextracting); // mudar de lugar a nota que está sendo gerada deixaria duas
   const chatVisible = $derived(chatOpen ?? innerWidth >= 1000);
+  const fit = (min: number, v: number, max: number) => Math.round(Math.max(min, Math.min(v, max)));
+  // Larguras das colunas em px: a escolhida ou a proporcional, sem deixar a nota com menos de 320. A lista tem a preferência.
+  const navMax = $derived(innerWidth - 320 - (chatVisible ? 300 : 0));
+  const navWidth = $derived(fit(180, widths.nav ?? fit(180, innerWidth * 0.22, 230), navMax));
+  const chatMax = $derived(innerWidth - 320 - navWidth);
+  const chatWidth = $derived(fit(300, widths.chat ?? fit(300, innerWidth * 0.31, 360), chatMax));
   const clock = (s: number) => [s / 3600, (s / 60) % 60, s % 60].map((n) => String(Math.floor(n)).padStart(2, "0")).join(":");
   /// Horário de uma fala: mm:ss em reunião de menos de uma hora.
   const stamp = (s: number, long: boolean) => (long ? clock(s) : clock(s).slice(3));
@@ -109,8 +121,8 @@
   const folderOf = (path: string) => path.replace(/^Reuniões\//, "").split("/").slice(0, -1).join("/");
   /// A pasta e as que a contêm: "A/B" → ["A", "A/B"].
   const lineage = (f: string) => f.split("/").filter(Boolean).map((_, i, all) => all.slice(0, i + 1).join("/"));
-  // ponytail: as pastas saem das notas, então uma pasta vazia não aparece. Listar do disco se alguém sentir falta.
-  const folders = $derived([...new Set(notes.flatMap((n) => lineage(folderOf(n.path))))].sort((a, b) => a.localeCompare(b, "pt-BR", { numeric: true })));
+  // As do disco e as das notas: a pasta das notas pode ter reuniões fora de `Reuniões/`.
+  const folders = $derived([...new Set([...onDisk, ...notes.flatMap((n) => lineage(folderOf(n.path)))])].sort((a, b) => a.localeCompare(b, "pt-BR", { numeric: true })));
   /// Reuniões da pasta e das subpastas dela.
   const inside = (f: string) => notes.filter((n) => lineage(folderOf(n.path)).includes(f));
   // Sai da lista atual: o que mudou de lugar ou foi apagado depois de marcado não vai junto.
@@ -144,15 +156,63 @@
 
   /// Roda sozinha a cada status: fora do `run`, para não apagar um erro que o usuário ainda não leu.
   async function refresh() {
-    const list = await invoke<Meta[]>("notes_list").catch(() => undefined);
+    const [list, dirs] = await Promise.all([invoke<Meta[]>("notes_list").catch(() => undefined), invoke<string[]>("folders_list").catch(() => [])]);
     unreadable = !list;
     notes = list ?? [];
+    onDisk = dirs;
+  }
+
+  function expand(list: string[]) {
+    expanded = list;
+    localStorage.setItem("pastas", JSON.stringify(list));
   }
 
   function toggle(f: string, on: boolean) {
-    if (on === expanded.includes(f)) return;
-    expanded = on ? [...expanded, f] : expanded.filter((x) => x !== f);
-    localStorage.setItem("pastas", JSON.stringify(expanded));
+    if (on !== expanded.includes(f)) expand(on ? [...expanded, f] : expanded.filter((x) => x !== f));
+  }
+
+  /// Ajusta a largura da lista ou do Copiloto; sem `width`, volta à proporcional.
+  function resize(side: "nav" | "chat", width?: number) {
+    widths[side] = width === undefined ? undefined : side === "nav" ? fit(180, width, navMax) : fit(300, width, chatMax);
+    localStorage.setItem("larguras", JSON.stringify(widths));
+  }
+
+  /// Abre o campo de nome na própria lista: pasta nova dentro de `parent` ou, com `old`, o nome novo dela.
+  function nameFolder(parent: string, old = "") {
+    naming = { parent, old, name: old.split("/").pop()! };
+    if (parent) toggle(parent, true);
+  }
+
+  /// Fecha o campo de nome e leva o foco para a pasta `f`; sem pasta, para o botão "Nova pasta".
+  async function named(f = naming?.old || naming?.parent) {
+    naming = null;
+    await tick();
+    document.querySelector<HTMLElement>(f ? `[data-folder="${CSS.escape(f)}"]` : '[data-trigger="folder"]')?.focus();
+  }
+
+  /// Cria ou renomeia. Se o núcleo recusar, o campo fica aberto, com o erro à vista.
+  async function saveFolder() {
+    if (!naming) return;
+    const { parent, old, name } = naming;
+    const path = old ? await run<string>("folder_rename", { folder: old, name }) : await run<string>("folder_create", { folder: `${parent}/${name}` });
+    if (path === undefined) return;
+    if (old) {
+      // O que a janela guarda pelo caminho muda junto: as pastas abertas e a nota aberta.
+      const renamed = (p: string) => (`${p}/`.startsWith(`${old}/`) ? path + p.slice(old.length) : p);
+      expand(expanded.map(renamed));
+      if (current?.path.startsWith("Reuniões/")) current.path = `Reuniões/${renamed(current.path.slice(9))}`;
+    }
+    await refresh();
+    lineage(path).slice(0, -1).forEach((f) => toggle(f, true));
+    await named(path);
+  }
+
+  async function deleteFolder({ parent, old }: { parent: string; old: string }) {
+    await run("folder_delete", { folder: old });
+    if (error) return;
+    toggle(old, false);
+    await refresh();
+    await named(parent);
   }
 
   /// Marca ou desmarca as reuniões: uma, ou todas as de uma pasta.
@@ -185,14 +245,46 @@
     notice = `Contexto de ${count} ${count === 1 ? "reunião" : "reuniões"} copiado. Cole no agente e diga o que você quer.`;
   }
 
-  /// Leva a nota aberta para a pasta digitada; o núcleo cria a que não existir.
-  async function move(path: string) {
-    const moved = await run<string>("note_move", { path, folder });
-    if (moved === undefined) return; // o formulário fica aberto, com o erro à vista
+  /// Leva a reunião para a pasta `to`, que o núcleo cria se não existir. Devolve o caminho novo, se deu certo.
+  async function place(path: string, to: string) {
+    const moved = await run<string>("note_move", { path, folder: to });
+    if (moved === undefined) return;
+    if (current?.path === path) current.path = moved;
     await refresh();
-    if (current?.path !== path) return;
-    await open(moved);
-    await stay();
+    lineage(folderOf(moved)).forEach((f) => toggle(f, true)); // a reunião fica à vista onde caiu
+    return moved;
+  }
+
+  /// "Mover para pasta", na nota aberta. Se falhar, o formulário fica aberto, com o erro à vista.
+  async function move(path: string) {
+    const moved = await place(path, folder);
+    if (moved && current?.path === moved) await stay();
+  }
+
+  /// Onde dá para soltar uma reunião: a pasta `f`, ou fora das pastas (""). A pasta de dentro ganha da de fora.
+  const target = (f: string) => ({
+    ondragover(e: DragEvent) {
+      if (!dragging) return;
+      e.preventDefault();
+      e.stopPropagation();
+      over = f;
+    },
+    ondrop(e: DragEvent) {
+      if (!dragging) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const path = dragging;
+      dragging = over = null; // a linha sai do lugar, e o `dragend` dela pode não chegar
+      place(path, f);
+    },
+  });
+
+  /// Arrasto fora dos alvos. Arquivo solto na janela faria a webview navegar até ele.
+  function stray(e: DragEvent) {
+    over = null;
+    if (!e.dataTransfer?.types.includes("Files")) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "none";
   }
 
   /// Fecha o formulário de pasta e devolve o foco ao botão que o abriu.
@@ -364,7 +456,7 @@
     };
   };
 
-  /// Esc fecha só a camada de cima: pergunta, Ajustes, confirmação armada, formulário de pasta, seleção, destaque. Tecla segurada não fecha duas.
+  /// Esc fecha só a camada de cima: pergunta, Ajustes, confirmação armada, nome de pasta na lista, formulário de pasta, seleção, destaque. Tecla segurada não fecha duas.
   function escape(e: KeyboardEvent) {
     if (e.key !== "Escape") return;
     if (asks.length || config) e.preventDefault(); // quem fecha o diálogo é esta função, não o navegador
@@ -372,6 +464,7 @@
     if (asks.length) answer(false);
     else if (config) config = null;
     else if (armed) disarm();
+    else if (naming) named();
     else if (moving) stay();
     else if (picked && !query) unpick(); // com busca digitada, o Esc é dela
     else highlight = origin = null;
@@ -421,6 +514,14 @@
       const found = await invoke<Hit[]>("notes_search", { query: q }).catch((e) => ((error = String(e)), []));
       if (q === query.trim()) hits = found;
     }, 200);
+    return () => clearTimeout(timer);
+  });
+
+  // Parar o arrasto sobre uma pasta fechada a abre, para alcançar as de dentro.
+  $effect(() => {
+    const f = over;
+    if (!f) return;
+    const timer = setTimeout(() => toggle(f, true), 700);
     return () => clearTimeout(timer);
   });
 
@@ -488,31 +589,93 @@
   });
 </script>
 
-<svelte:window onkeydown={escape} bind:innerWidth />
+<svelte:window onkeydown={escape} ondragover={stray} ondrop={stray} bind:innerWidth />
 
 <!-- Texto do agente: negrito e citações clicáveis, sem HTML cru. Numa linha só: espaço do template viraria espaço antes da pontuação. -->
 {#snippet rich(text: string)}
   {#each parts(text) as p}{#if p.cite}{const c = $derived(p.cite)}<button class="cite" aria-label="Abrir a origem em {source(c.path)}" title={source(c.path)} onclick={() => open(c.path, c.block)}>origem</button>{:else if p.bold}<strong>{p.bold}</strong>{:else}{p.text}{/if}{/each}
 {/snippet}
 
+<!-- A divisória entre duas colunas: arrasta-se com o ponteiro ou, com o foco nela, com as setas. `grow`: a seta que alarga. -->
+{#snippet split(side: "nav" | "chat", label: string, width: number, min: number, max: number, grow: string)}
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+  <div
+    class={["split", side]}
+    style="{side === 'nav' ? 'left' : 'right'}: {width}px"
+    role="separator"
+    tabindex="0"
+    aria-orientation="vertical"
+    aria-label={label}
+    aria-valuenow={width}
+    aria-valuemin={min}
+    aria-valuemax={max}
+    title="Arraste para mudar a largura. Dois cliques voltam ao padrão."
+    onmousedown={(e) => e.preventDefault() /* senão o arrasto seleciona o texto das colunas */}
+    onpointerdown={(e) => e.currentTarget.setPointerCapture(e.pointerId)}
+    onpointermove={(e) => e.currentTarget.hasPointerCapture(e.pointerId) && resize(side, side === "nav" ? e.clientX : innerWidth - e.clientX)}
+    ondblclick={() => resize(side)}
+    onkeydown={(e) => {
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      e.preventDefault();
+      resize(side, width + (e.key === grow ? 16 : -16));
+    }}
+  ></div>
+{/snippet}
+
+<!-- O nome de uma pasta, digitado no lugar dela na lista. Apagar só aparece na pasta vazia. -->
+{#snippet nameForm(at: { parent: string; old: string; name: string })}
+  <form
+    class="naming"
+    onsubmit={(e) => {
+      e.preventDefault();
+      saveFolder();
+    }}
+  >
+    <input bind:value={at.name} placeholder="Nome da pasta" aria-label={at.old ? `Novo nome da pasta ${at.old}` : at.parent ? `Nova pasta em ${at.parent}` : "Nova pasta"} {@attach (el) => (el.focus(), el.select())} />
+    <button class="small" disabled={!at.name.trim()}>{at.old ? "Salvar" : "Criar"}</button>
+    <button type="button" class="small" onclick={() => named()}>Cancelar</button>
+    {#if at.old && !inside(at.old).length && !folders.some((f) => f.startsWith(`${at.old}/`))}
+      <button type="button" class="small" onclick={() => deleteFolder(at)}>Apagar pasta</button>
+    {/if}
+  </form>
+{/snippet}
+
 <!-- Um nível da lista: as subpastas, em ordem alfabética, e depois as reuniões, na ordem escolhida nos Ajustes. -->
 {#snippet level(parent: string)}
+  {#if naming && !naming.old && naming.parent === parent}<li>{@render nameForm(naming)}</li>{/if}
   {#each folders.filter((f) => f.slice(0, Math.max(0, f.lastIndexOf("/"))) === parent) as f (f)}
     {const all = $derived(inside(f))}
-    <li>
-      <!-- Fora do `summary`: dentro dele o leitor de tela pode não anunciar a caixa. -->
+    <li class={{ over: over === f }} {...target(f)}>
+      <!-- Fora do `summary`: dentro dele o leitor de tela pode não anunciar a caixa nem os botões. -->
       {#if picked}
         {const count = $derived(all.filter((n) => picked?.includes(n.path)).length)}
-        <input type="checkbox" checked={count === all.length} indeterminate={count > 0 && count < all.length} aria-label="Pasta {f}" onchange={(e) => mark(all, e.currentTarget.checked)} />
+        <input type="checkbox" disabled={!all.length} checked={count > 0 && count === all.length} indeterminate={count > 0 && count < all.length} aria-label="Pasta {f}" onchange={(e) => mark(all, e.currentTarget.checked)} />
+      {:else if naming?.old === f}
+        {@render nameForm(naming)}
+      {:else if onDisk.includes(f) && !dragging}
+        <div class="tools">
+          <button class="icon add" aria-label="Nova pasta em {f}" title="Nova pasta aqui dentro" onclick={() => nameFolder(f)}></button>
+          <button class="icon edit" aria-label="Renomear a pasta {f}" title={movable ? "Renomear a pasta" : "Espere a nota em andamento ficar pronta"} disabled={!movable} onclick={() => nameFolder(parent, f)}></button>
+        </div>
       {/if}
       <details open={expanded.includes(f)} ontoggle={(e) => toggle(f, e.currentTarget.open)}>
-        <summary>{f.split("/").pop()} <small>{all.length}</small></summary>
+        <summary data-folder={f} hidden={naming?.old === f}>{f.split("/").pop()} <small>{all.length}</small></summary>
         <ul>{@render level(f)}</ul>
       </details>
     </li>
   {/each}
   {#each notes.filter((n) => folderOf(n.path) === parent) as n (n.path)}
-    <li>
+    <!-- O estado muda depois do `dragstart`: mexer na página dentro dele cancela o arrasto no Chromium. -->
+    <li
+      class={{ dragging: dragging === n.path }}
+      draggable={movable && !picked}
+      ondragstart={(e) => {
+        e.dataTransfer!.effectAllowed = "move";
+        e.dataTransfer!.setData("text/plain", n.title);
+        setTimeout(() => (dragging = n.path));
+      }}
+      ondragend={() => (dragging = over = null)}
+    >
       {#if picked}
         <label class="row"><input type="checkbox" checked={picked.includes(n.path)} onchange={(e) => mark([n], e.currentTarget.checked)} /><small>{day(n.date)} · {n.start}</small>{n.title}</label>
       {:else}
@@ -579,7 +742,7 @@
 {#if error || notice || status.message}
   {const bad = $derived(!!error || (!notice && status.state === "error"))}
   <p class={["banner", { error: bad }]} role={bad ? "alert" : "status"}>
-    <span>{#if bad}<strong>Erro:</strong> {/if}{error || notice || status.message}</span>
+    <span>{#if bad}<strong>Erro:</strong>{" "}{/if}{error || notice || status.message}</span>
     {#if error || notice}<button class="small" onclick={() => (error = notice = "")}>Fechar</button>{/if}
   </p>
 {/if}
@@ -596,14 +759,17 @@
   </p>
 {/if}
 
-<main class={{ chat: chatVisible }}>
+<main style:grid-template-columns="{navWidth}px minmax(0, 1fr) {chatVisible ? `${chatWidth}px` : ''}">
   <nav aria-label="Reuniões">
     <input class="search" type="search" bind:value={query} placeholder="Buscar nas reuniões" aria-label="Buscar nas reuniões" />
     <!-- Fora do `if` da busca: a seleção não some enquanto se procura outra reunião. -->
-    <div class="head">
-      <h2>{hits ? "Resultados" : "Reuniões"}</h2>
-      {#if picked || (notes.length && !hits)}
-        <button class="small" data-trigger="pick" title={picked ? undefined : "Marcar reuniões e pastas para copiar o contexto"} onclick={() => (picked ? unpick() : (picked = []))}>{picked ? "Cancelar" : "Selecionar"}</button>
+    <div class={["head", { over: over === "" }]} {...target("")}>
+      <h2>{dragging ? "Soltar fora das pastas" : hits ? "Resultados" : "Reuniões"}</h2>
+      {#if !dragging && !picked && !hits}
+        <button class="icon add" data-trigger="folder" aria-label="Nova pasta" title="Nova pasta" onclick={() => nameFolder("")}></button>
+      {/if}
+      {#if !dragging && (picked || (notes.length && !hits))}
+        <button class="small" data-trigger="pick" title={picked ? undefined : "Marcar reuniões e pastas para copiar o contexto"} onclick={() => (picked ? unpick() : ((picked = []), (naming = null)))}>{picked ? "Cancelar" : "Selecionar"}</button>
       {/if}
       {#if picked}
         <button class="copy" disabled={!chosen.length} onclick={copyContext}>Copiar contexto{chosen.length ? ` (${chosen.length})` : ""}</button>
@@ -620,8 +786,9 @@
         {/each}
       </ul>
     {:else}
-      <ul class={{ picking: picked }}>
-        {#if notes.length}{@render level("")}{:else}
+      <ul class={{ picking: picked }} {...target("")}>
+        {@render level("")}
+        {#if !notes.length}
           <li class="empty">{unreadable ? "Não consegui ler a pasta das notas. Confira o caminho em Ajustes." : "Nenhuma nota ainda. Grave uma reunião para começar."}</li>
         {/if}
       </ul>
@@ -653,6 +820,7 @@
       </form>
     {/if}
   </nav>
+  {@render split("nav", "Largura da lista de reuniões", navWidth, 180, navMax, "ArrowRight")}
 
   <!-- O destaque do salto apaga sozinho; o fim da animação sobe das falas até aqui. -->
   <article bind:this={article} onanimationend={() => (highlight = null)}>
@@ -763,6 +931,7 @@
     {/if}
   </article>
 
+  {#if chatVisible}{@render split("chat", "Largura do Copiloto", chatWidth, 300, chatMax, "ArrowLeft")}{/if}
   <aside id="copilot" aria-label="Copiloto" hidden={!chatVisible}>
     <div class="head">
       <h2>Copiloto</h2>

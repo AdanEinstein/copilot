@@ -493,12 +493,43 @@ header {
 main {
   flex: 1;
   min-height: 0;
-  display: grid;
-  grid-template-columns: clamp(180px, 22vw, 230px) minmax(0, 1fr);
+  position: relative;
+  display: grid; /* as larguras vêm do App.svelte: dá para arrastar as divisórias */
 }
 
-main.chat {
-  grid-template-columns: clamp(180px, 22vw, 230px) minmax(0, 1fr) clamp(300px, 31vw, 360px);
+/* Divisória: 8px para pegar, encostada no fio entre as colunas, do lado que não tem barra de rolagem. */
+.split {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 2;
+  width: 8px;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+.split.chat {
+  margin-right: -8px;
+}
+
+.split::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 3px;
+}
+
+.split:is(:hover, :active, :focus-visible)::before {
+  background: var(--edge);
+}
+
+.split:focus-visible {
+  outline: none;
+}
+
+.split:focus-visible::before {
+  background: var(--text);
 }
 
 nav,
@@ -592,26 +623,107 @@ nav .head {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
-  margin-top: 6px;
-  padding: 10px 0 6px;
+  margin: 6px -6px 0;
+  padding: 10px 6px 6px;
   background: var(--bg);
 }
 
 nav .head h2 {
   flex: 1;
   margin: 0;
+  line-height: 26px; /* a altura dos botões ao lado: a lista não pula quando eles saem, no arrasto */
 }
 
 nav .copy {
   width: 100%;
 }
 
-/* Seleção: a caixa fica à esquerda, por cima da linha, que recua para dar lugar a ela. */
-nav .picking li {
+/* Botão só de ícone: o desenho é uma máscara na cor do texto. */
+button.icon {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  padding: 0;
+  border-color: transparent;
+  background: none;
+}
+
+button.icon::before {
+  content: "";
+  width: 14px;
+  height: 14px;
+  background: currentColor;
+}
+
+button.icon.add::before {
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12.5 6V4.5a1 1 0 0 0-1-1H7L5.5 2h-3a1 1 0 0 0-1 1v7.5a1 1 0 0 0 1 1H6M10.5 8.500v4m-2-2h4'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+button.icon.edit::before {
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14' fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9.500 2.500 2 2-7 7-2.500.500.500-2.500z'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+/* Ações da pasta: aparecem com o ponteiro ou o foco na linha, por cima da contagem. */
+nav li {
   position: relative;
 }
 
+nav .tools {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  display: flex;
+  border-radius: 6px;
+  background: var(--hover);
+  opacity: 0;
+}
+
+nav .tools:is(:hover, :focus-within),
+nav li:has(> details > summary:is(:hover, :focus-visible)) > .tools {
+  opacity: 1;
+}
+
+nav .tools:hover + details > summary {
+  background: var(--hover);
+}
+
+/* Nome em duas linhas: a contagem fica no meio da linha, e sobraria pela metade debaixo dos botões. */
+nav .tools + details > summary:is(:hover, :focus-visible) small,
+nav .tools:is(:hover, :focus-within) + details > summary small {
+  visibility: hidden;
+}
+
+nav summary[hidden] {
+  display: none;
+}
+
+nav .naming {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+
+nav .naming input {
+  width: 100%;
+}
+
+/* Arrasto: a linha que sai esmaece; o lugar onde ela vai cair ganha fundo e contorno. */
+nav li.dragging {
+  opacity: 0.5;
+}
+
+nav li.over > details > summary,
+nav .head.over {
+  outline: 1px dashed var(--text);
+  outline-offset: -1px;
+  border-radius: 6px;
+  background: var(--select);
+}
+
+/* Seleção: a caixa fica à esquerda, por cima da linha, que recua para dar lugar a ela. */
 nav .picking input {
   position: absolute;
   top: 8px;

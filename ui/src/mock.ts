@@ -54,6 +54,7 @@ const older = {
 // Terceira nota, já numa subpasta.
 const filed = { ...older, path: "Reuniões/Projeto Pagamentos/Fase 0/2026-12-10 0900 Abertura do projeto.md", title: "Abertura do projeto", date: "2026-12-10", start: "09:00" };
 const all = [{ path, ...note }, older, filed]; // da mais nova para a mais antiga
+let dirs = ["Projeto Pagamentos", "Projeto Pagamentos/Fase 0", "Pasta vazia"];
 let config = { notes_dir: "~/Documentos/Copilot", oldest_first: false, model_quality: "claude-opus-5-6", model_live: "claude-haiku-5-5", stt_model: "parakeet", glossary: ["Azure DevOps", "runbook"], audio_retention_days: 7, live_transcription: true, hotkey_record: "Ctrl+Shift+F7", hotkey_suggest: "Ctrl+Shift+F8", hotkey_explain: "Ctrl+Shift+F9", panel_hidden_from_share: true, screen_context: false, screen_interval_secs: 30, connectors: [], claude_connectors: false, trusted_tools: ["mcp__jira__create_ticket"], onboarded: true };
 
 mockIPC(
@@ -85,9 +86,30 @@ mockIPC(
         return (config.oldest_first ? all.toReversed() : all).map((n) => ({ path: n.path, date: n.date, start: n.start, title: n.title }));
       case "notes_context":
         return `Contexto de mentira:\n${(args as { paths: string[] }).paths.join("\n")}`;
+      case "folders_list":
+        return dirs;
+      case "folder_create": {
+        const folder = (args as { folder: string }).folder.split("/").map((p) => p.trim()).filter(Boolean).join("/");
+        if (dirs.includes(folder)) throw `já existe a pasta "${folder}"`;
+        dirs.push(folder);
+        return folder;
+      }
+      case "folder_rename": {
+        const { folder, name } = args as { folder: string; name: string };
+        const to = [...folder.split("/").slice(0, -1), name.trim()].join("/");
+        if (dirs.includes(to) && to !== folder) throw `já existe a pasta "${name}"`;
+        const renamed = (p: string) => (`${p}/`.startsWith(`${folder}/`) ? to + p.slice(folder.length) : p);
+        dirs = dirs.map(renamed);
+        for (const n of all) n.path = `Reuniões/${renamed(n.path.slice(9))}`;
+        return to;
+      }
+      case "folder_delete":
+        dirs = dirs.filter((d) => d !== (args as { folder: string }).folder);
+        return;
       case "note_move": {
         const { path, folder } = args as { path: string; folder: string };
         if (folder.includes("#")) throw `a pasta "${folder}" não pode ter #`; // um erro, para ver o formulário com ele
+        if (folder && !dirs.includes(folder)) dirs.push(folder);
         const found = all.find((n) => n.path === path)!;
         return (found.path = ["Reuniões", ...folder.split("/").filter(Boolean), path.split("/").pop()].join("/"));
       }

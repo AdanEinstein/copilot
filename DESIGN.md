@@ -171,7 +171,7 @@ Uma família só, em tamanhos fixos. A hierarquia vem de tamanho, peso e da Tint
 
 ## Layout
 
-Barra no topo com 56px de altura mínima, a mesma em todos os estados. Abaixo, três colunas: lista (22% da janela, entre 180px e 230px), nota (o que sobra) e Copiloto (31% da janela, entre 300px e 360px).
+Barra no topo com 56px de altura mínima, a mesma em todos os estados. Abaixo, três colunas: lista (22% da janela, entre 180px e 230px), nota (o que sobra) e Copiloto (31% da janela, entre 300px e 360px). As divisórias se arrastam (ou andam 16px com as setas): a largura escolhida vale até dois cliques a devolverem ao padrão, e a nota nunca fica com menos de 320px. Divisória: 8px para pegar, com um traço de 3px em Borda de Controle sob o ponteiro e em Tinta com o foco.
 
 Abaixo de 1000px de largura o Copiloto começa fechado e a nota fica com a largura toda; o botão "Copiloto" da barra abre e fecha a coluna em qualquer largura. Nessa faixa os medidores de nível perdem o rótulo e, com o descarte armado, a barra esconde "Copiloto" e "Ajustes" para caber a decisão.
 
@@ -216,6 +216,10 @@ Folha com Borda de Controle, 6px de canto, 6px 9px. Marcador de exemplo em Tinta
 Linha da lista de reuniões e dos resultados de busca: sem borda, 6px 9px. Sob o cursor, Tinta de Passagem; a escolhida, Tinta de Escolha com `aria-current`.
 
 Pasta: `<details>` nativo com a mesma linha, em peso 600, a seta à esquerda e a contagem de reuniões à direita em Meta. O conteúdo recua junto de um fio de Pauta. Pastas vêm antes das reuniões, em ordem alfabética.
+
+Ações da pasta: dois botões de ícone de 24px (nova pasta aqui dentro, renomear) aparecem por cima da contagem quando o ponteiro ou o foco está na linha; o de nova pasta também fica no título da lista. O nome é digitado no lugar da linha, com "Criar" ou "Salvar", "Cancelar" e, na pasta vazia, "Apagar pasta". Ícone só em máscara SVG na cor do texto, sempre com `aria-label` e `title`.
+
+Arrasto: a reunião arrastada esmaece a 50%; a pasta que vai recebê-la ganha Tinta de Escolha e contorno tracejado, e a fechada se abre depois de 0,7s. O título da lista vira "Soltar fora das pastas". O caminho pelo teclado é "Mover para pasta", na nota.
 
 Seleção: "Selecionar", ao lado do título da lista, troca a linha por uma caixa com rótulo; "Cancelar" ocupa o mesmo lugar. A caixa da pasta marca tudo o que há dentro e, com só uma parte marcada, mostra um traço. "Copiar contexto (N)" ocupa a largura da lista, é um botão comum e fica preso ao topo, com o título, quando a lista rola. Esc sai da seleção.
 

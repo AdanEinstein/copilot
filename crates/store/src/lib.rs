@@ -429,6 +429,66 @@ impl Store {
         Ok(rel)
     }
 
+    /// As pastas de reuniões, inclusive as vazias, no formato que `move_to` recebe ("Projeto X/Fase 0").
+    pub fn folders(&self) -> Vec<String> {
+        fn collect(dir: &Path, parent: &str, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') || !entry.path().is_dir() || (parent.is_empty() && name.eq_ignore_ascii_case(ATTACHMENTS)) {
+                    continue;
+                }
+                let rel = if parent.is_empty() { name } else { format!("{parent}/{name}") };
+                collect(&entry.path(), &rel, out);
+                out.push(rel);
+            }
+        }
+        let mut out = Vec::new();
+        collect(&self.dir.join(ROOT), "", &mut out);
+        out
+    }
+
+    /// Pasta que veio da interface e está mesmo na lista: assim não sai de `Reuniões/`, nem é a dos anexos.
+    fn existing_folder(&self, folder: &str) -> Result<PathBuf> {
+        if !self.folders().iter().any(|f| f == folder) {
+            bail!("a pasta \"{folder}\" não existe mais em {ROOT}");
+        }
+        Ok(self.dir.join(ROOT).join(folder))
+    }
+
+    /// Cria a pasta, com as que faltarem no caminho. Devolve o nome como ficou.
+    pub fn folder_create(&self, folder: &str) -> Result<String> {
+        let name = named(folder)?;
+        let path = self.dir.join(ROOT).join(&name);
+        if path.exists() {
+            bail!("já existe a pasta \"{name}\"");
+        }
+        std::fs::create_dir_all(&path).with_context(|| format!("criando a pasta {name}"))?;
+        Ok(name)
+    }
+
+    /// Troca o nome da pasta, no lugar onde ela está; as reuniões vão junto. Devolve o caminho novo.
+    pub fn folder_rename(&self, folder: &str, name: &str) -> Result<String> {
+        let from = self.existing_folder(folder)?;
+        if name.contains(['/', '\\']) {
+            bail!("o nome da pasta não pode ter barra");
+        }
+        let name = named(name)?;
+        let (parent, old) = folder.rsplit_once('/').unwrap_or(("", folder));
+        let to = from.with_file_name(&name);
+        // Só maiúsculas mudaram: no Windows, quem "já existe" é a própria pasta.
+        if to.exists() && name.to_lowercase() != old.to_lowercase() {
+            bail!("já existe a pasta \"{name}\"");
+        }
+        std::fs::rename(&from, &to).with_context(|| format!("renomeando a pasta {folder}"))?;
+        self.sync()?;
+        Ok(if parent.is_empty() { name } else { format!("{parent}/{name}") })
+    }
+
+    /// Apaga uma pasta vazia. Com qualquer coisa dentro, o sistema recusa e nada se perde.
+    pub fn folder_delete(&self, folder: &str) -> Result<()> {
+        std::fs::remove_dir(self.existing_folder(folder)?).with_context(|| format!("só dá para apagar pasta vazia, e \"{folder}\" não foi apagada"))
+    }
+
     /// Regrava a nota `old`, na mesma pasta. Se o título mudou, o arquivo muda de nome; a antiga só é
     /// removida depois de a nova estar gravada.
     pub fn replace(&self, old: &str, note: &Note) -> Result<String> {
@@ -627,6 +687,8 @@ Reuniões que eu gravei e o app Copilot transcreveu, uma por arquivo Markdown. A
 
 /// Pasta das reuniões, dentro da pasta das notas.
 const ROOT: &str = "Reuniões";
+/// Pasta das imagens, dentro de `Reuniões/`. As notas apontam para ela pelo caminho: não se renomeia nem recebe reunião.
+const ATTACHMENTS: &str = "anexos";
 /// Não cabem em nome de arquivo no Windows ou quebram as citações `[[nota#^s31]]`.
 const FORBIDDEN: &str = r#"/\:*?"<>|#^[]"#;
 
@@ -638,9 +700,18 @@ fn folder_path(folder: &str) -> Result<String> {
         if part.starts_with('.') || part.ends_with('.') || part.chars().any(|c| c.is_control() || FORBIDDEN.contains(c)) {
             bail!("a pasta \"{part}\" não pode começar nem terminar com ponto, nem ter : * ? \" < > | # ^ [ ]");
         }
+        if path == ROOT && part.eq_ignore_ascii_case(ATTACHMENTS) {
+            bail!("a pasta \"{ATTACHMENTS}\" é das imagens das notas: escolha outro nome");
+        }
         path += &format!("/{part}");
     }
     Ok(path)
+}
+
+/// Pasta digitada, já conferida e relativa a `Reuniões/`. Vazia não serve: seria a própria `Reuniões/`.
+fn named(folder: &str) -> Result<String> {
+    let path = folder_path(folder)?;
+    path.strip_prefix(&format!("{ROOT}/")).map(String::from).context("dê um nome à pasta")
 }
 
 /// Nome do arquivo da nota, sem a pasta e a extensão.
@@ -840,6 +911,48 @@ mod tests {
         assert!(store.move_to("../x.md", "a").is_err() && store.move_to("Reuniões/sumiu.md", "a").is_err());
         assert!(vault.join(&b).exists() && !vault.join("Reuniões/a").exists());
         assert_eq!(store.list().unwrap().len(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn folders_create_rename_and_delete() {
+        let dir = temp();
+        let vault = dir.join("vault");
+        let store = Store::open(&vault, &dir.join("data/index.sqlite")).unwrap();
+        let sorted = || {
+            let mut folders = store.folders();
+            folders.sort();
+            folders
+        };
+        assert!(sorted().is_empty());
+        assert_eq!(store.folder_create(" Projeto X / Fase 0 ").unwrap(), "Projeto X/Fase 0");
+        std::fs::create_dir_all(vault.join("Reuniões/anexos")).unwrap();
+        std::fs::create_dir_all(vault.join("Reuniões/.oculta")).unwrap();
+        assert_eq!(sorted(), ["Projeto X", "Projeto X/Fase 0"], "vazias aparecem; anexos e ocultas, não");
+
+        // Renomear leva as reuniões, e o índice acompanha.
+        let note = store.move_to(&store.save(&sample()).unwrap(), "Projeto X/Fase 0").unwrap();
+        assert_eq!(store.folder_rename("Projeto X", "Cliente Y").unwrap(), "Cliente Y");
+        assert_eq!(store.folder_rename("Cliente Y/Fase 0", "fase 0").unwrap(), "Cliente Y/fase 0", "só maiúsculas");
+        assert_eq!(sorted(), ["Cliente Y", "Cliente Y/fase 0"]);
+        let listed = store.list().unwrap();
+        assert_eq!((listed.len(), listed[0].path.as_str()), (1, note.replace("Projeto X/Fase 0", "Cliente Y/fase 0").as_str()));
+
+        // Recusas: nada muda no disco.
+        store.folder_create("Outra").unwrap();
+        for bad in ["", " / ", "..", "a/b", "a\\b", "C:", ".oculta", "anexos", "Cliente Y"] {
+            assert!(store.folder_rename("Outra", bad).is_err(), "renomeou para {bad:?}");
+        }
+        for bad in ["", "../fora", "Anexos", "anexos/x", "Outra"] {
+            assert!(store.folder_create(bad).is_err(), "criou {bad:?}");
+        }
+        for bad in ["", ".", "..", "../data", "anexos", "sumiu"] {
+            assert!(store.folder_rename(bad, "z").is_err() && store.folder_delete(bad).is_err(), "aceitou {bad:?}");
+        }
+        assert!(store.folder_delete("Cliente Y/fase 0").is_err(), "apagou pasta com reunião");
+        store.folder_delete("Outra").unwrap();
+        assert_eq!(sorted(), ["Cliente Y", "Cliente Y/fase 0"]);
+        assert!(vault.join("Reuniões/anexos").is_dir() && dir.join("data").is_dir());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
