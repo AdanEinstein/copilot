@@ -933,6 +933,12 @@ fn notes_list(app: AppHandle) -> Cmd<Vec<NoteMeta>> {
     Ok(notes)
 }
 
+/// Texto para colar num agente fora do app: caminho e essencial de cada nota de `paths`.
+#[tauri::command(async)]
+fn notes_context(app: AppHandle, paths: Vec<String>) -> Cmd<String> {
+    app.state::<State>().store.lock().unwrap().context(&paths).map_err(text)
+}
+
 /// Muda a nota de pasta. `folder` é relativa a `Reuniões/`, e a que não existir é criada. Devolve o caminho novo.
 #[tauri::command(async)]
 fn note_move(app: AppHandle, path: String, folder: String) -> Cmd<String> {
@@ -1783,6 +1789,7 @@ pub fn run() {
             record_discard,
             record_stop,
             notes_list,
+            notes_context,
             notes_search,
             item_set_done,
             note_get,

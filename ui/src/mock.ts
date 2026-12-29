@@ -83,6 +83,8 @@ mockIPC(
         return;
       case "notes_list":
         return (config.oldest_first ? all.toReversed() : all).map((n) => ({ path: n.path, date: n.date, start: n.start, title: n.title }));
+      case "notes_context":
+        return `Contexto de mentira:\n${(args as { paths: string[] }).paths.join("\n")}`;
       case "note_move": {
         const { path, folder } = args as { path: string; folder: string };
         if (folder.includes("#")) throw `a pasta "${folder}" não pode ter #`; // um erro, para ver o formulário com ele

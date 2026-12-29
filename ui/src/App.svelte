@@ -63,6 +63,7 @@
   let elapsed = $state(0);
   let notes = $state<Meta[]>([]);
   let expanded = $state<string[]>(JSON.parse(localStorage.getItem("pastas") ?? "[]")); // pastas abertas na lista: sobrevivem à janela fechada
+  let picked = $state<string[] | null>(null); // reuniões marcadas para copiar; null: fora do modo de seleção
   let moving = $state(false); // o formulário de pasta da nota aberta
   let folder = $state(""); // pasta digitada nele
   let unreadable = $state(false); // a pasta das notas não abriu: diferente de vazia
@@ -110,6 +111,10 @@
   const lineage = (f: string) => f.split("/").filter(Boolean).map((_, i, all) => all.slice(0, i + 1).join("/"));
   // ponytail: as pastas saem das notas, então uma pasta vazia não aparece. Listar do disco se alguém sentir falta.
   const folders = $derived([...new Set(notes.flatMap((n) => lineage(folderOf(n.path))))].sort((a, b) => a.localeCompare(b, "pt-BR", { numeric: true })));
+  /// Reuniões da pasta e das subpastas dela.
+  const inside = (f: string) => notes.filter((n) => lineage(folderOf(n.path)).includes(f));
+  // Sai da lista atual: o que mudou de lugar ou foi apagado depois de marcado não vai junto.
+  const chosen = $derived(notes.filter((n) => picked?.includes(n.path)));
   const calm = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
   const focus = (el: HTMLElement) => el.focus();
 
@@ -148,6 +153,36 @@
     if (on === expanded.includes(f)) return;
     expanded = on ? [...expanded, f] : expanded.filter((x) => x !== f);
     localStorage.setItem("pastas", JSON.stringify(expanded));
+  }
+
+  /// Marca ou desmarca as reuniões: uma, ou todas as de uma pasta.
+  function mark(list: Meta[], on: boolean) {
+    const paths = list.map((n) => n.path);
+    picked = [...(picked ?? []).filter((p) => !paths.includes(p)), ...(on ? paths : [])];
+  }
+
+  /// Sai da seleção e devolve o foco ao botão que a abriu.
+  async function unpick() {
+    picked = null;
+    await tick();
+    document.querySelector<HTMLElement>('[data-trigger="pick"]')?.focus();
+  }
+
+  /// Copia o contexto das reuniões marcadas, para colar num agente fora do app.
+  async function copyContext() {
+    const count = chosen.length;
+    error = notice = "";
+    const text = invoke<string>("notes_context", { paths: chosen.map((n) => n.path) });
+    try {
+      // A cópia começa no clique, com o texto ainda por vir: depois de um `await` o WebKit pode recusá-la.
+      // E espera também o núcleo: se ele falha, o WebKitGTK copia a mensagem de erro e dá a escrita por boa.
+      await Promise.all([navigator.clipboard.write([new ClipboardItem({ "text/plain": text.then((t) => new Blob([t], { type: "text/plain" })) })]), text]);
+    } catch (e) {
+      error = await text.then(() => `Não consegui copiar o contexto: ${e}`, String); // se foi o núcleo que falhou, vale o erro dele
+      return;
+    }
+    await unpick();
+    notice = `Contexto de ${count} ${count === 1 ? "reunião" : "reuniões"} copiado. Cole no agente e diga o que você quer.`;
   }
 
   /// Leva a nota aberta para a pasta digitada; o núcleo cria a que não existir.
@@ -329,7 +364,7 @@
     };
   };
 
-  /// Esc fecha só a camada de cima: pergunta, Ajustes, confirmação armada, formulário de pasta, destaque. Tecla segurada não fecha duas.
+  /// Esc fecha só a camada de cima: pergunta, Ajustes, confirmação armada, formulário de pasta, seleção, destaque. Tecla segurada não fecha duas.
   function escape(e: KeyboardEvent) {
     if (e.key !== "Escape") return;
     if (asks.length || config) e.preventDefault(); // quem fecha o diálogo é esta função, não o navegador
@@ -338,6 +373,7 @@
     else if (config) config = null;
     else if (armed) disarm();
     else if (moving) stay();
+    else if (picked && !query) unpick(); // com busca digitada, o Esc é dela
     else highlight = origin = null;
   }
 
@@ -462,16 +498,26 @@
 <!-- Um nível da lista: as subpastas, em ordem alfabética, e depois as reuniões, na ordem escolhida nos Ajustes. -->
 {#snippet level(parent: string)}
   {#each folders.filter((f) => f.slice(0, Math.max(0, f.lastIndexOf("/"))) === parent) as f (f)}
+    {const all = $derived(inside(f))}
     <li>
+      <!-- Fora do `summary`: dentro dele o leitor de tela pode não anunciar a caixa. -->
+      {#if picked}
+        {const count = $derived(all.filter((n) => picked?.includes(n.path)).length)}
+        <input type="checkbox" checked={count === all.length} indeterminate={count > 0 && count < all.length} aria-label="Pasta {f}" onchange={(e) => mark(all, e.currentTarget.checked)} />
+      {/if}
       <details open={expanded.includes(f)} ontoggle={(e) => toggle(f, e.currentTarget.open)}>
-        <summary>{f.split("/").pop()} <small>{notes.filter((n) => lineage(folderOf(n.path)).includes(f)).length}</small></summary>
+        <summary>{f.split("/").pop()} <small>{all.length}</small></summary>
         <ul>{@render level(f)}</ul>
       </details>
     </li>
   {/each}
   {#each notes.filter((n) => folderOf(n.path) === parent) as n (n.path)}
     <li>
-      <button class="row" aria-current={current?.path === n.path ? "true" : undefined} onclick={() => open(n.path)}><small>{day(n.date)} · {n.start}</small>{n.title}</button>
+      {#if picked}
+        <label class="row"><input type="checkbox" checked={picked.includes(n.path)} onchange={(e) => mark([n], e.currentTarget.checked)} /><small>{day(n.date)} · {n.start}</small>{n.title}</label>
+      {:else}
+        <button class="row" aria-current={current?.path === n.path ? "true" : undefined} onclick={() => open(n.path)}><small>{day(n.date)} · {n.start}</small>{n.title}</button>
+      {/if}
     </li>
   {/each}
 {/snippet}
@@ -553,8 +599,17 @@
 <main class={{ chat: chatVisible }}>
   <nav aria-label="Reuniões">
     <input class="search" type="search" bind:value={query} placeholder="Buscar nas reuniões" aria-label="Buscar nas reuniões" />
+    <!-- Fora do `if` da busca: a seleção não some enquanto se procura outra reunião. -->
+    <div class="head">
+      <h2>{hits ? "Resultados" : "Reuniões"}</h2>
+      {#if picked || (notes.length && !hits)}
+        <button class="small" data-trigger="pick" title={picked ? undefined : "Marcar reuniões e pastas para copiar o contexto"} onclick={() => (picked ? unpick() : (picked = []))}>{picked ? "Cancelar" : "Selecionar"}</button>
+      {/if}
+      {#if picked}
+        <button class="copy" disabled={!chosen.length} onclick={copyContext}>Copiar contexto{chosen.length ? ` (${chosen.length})` : ""}</button>
+      {/if}
+    </div>
     {#if hits}
-      <h2>Resultados</h2>
       <ul>
         {#each hits as h}
           <li>
@@ -565,8 +620,7 @@
         {/each}
       </ul>
     {:else}
-      <h2>Reuniões</h2>
-      <ul>
+      <ul class={{ picking: picked }}>
         {#if notes.length}{@render level("")}{:else}
           <li class="empty">{unreadable ? "Não consegui ler a pasta das notas. Confira o caminho em Ajustes." : "Nenhuma nota ainda. Grave uma reunião para começar."}</li>
         {/if}

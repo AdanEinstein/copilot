@@ -282,6 +282,13 @@ input[type="checkbox"]:checked {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23fff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m2.5 6.5 2.5 2.5 4.5-5'/%3E%3C/svg%3E");
 }
 
+/* Pasta com só uma parte marcada: um traço no lugar do visto. */
+input[type="checkbox"]:indeterminate {
+  border-color: var(--accent);
+  background-color: var(--accent);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23fff' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M3 6h6'/%3E%3C/svg%3E");
+}
+
 input[type="checkbox"]:disabled {
   cursor: default;
 }
@@ -502,6 +509,11 @@ aside {
   padding: 4px 14px 16px;
 }
 
+/* A altura do título preso com "Copiar contexto": o foco pelo teclado não para atrás dele. */
+nav {
+  scroll-padding-top: 84px;
+}
+
 nav ul {
   margin: 0;
   padding: 0;
@@ -518,7 +530,8 @@ nav .row {
   width: 100%;
   margin-bottom: 2px;
   padding: 6px 9px;
-  border-color: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
   background: none;
   text-align: left;
   white-space: normal;
@@ -569,6 +582,52 @@ nav details > ul {
   margin: 0 0 6px 8px;
   padding-left: 4px;
   border-left: 1px solid var(--line);
+}
+
+/* Título da lista, com a entrada da seleção. Preso ao topo: com a lista rolada, "Copiar contexto" segue à mão. */
+nav .head {
+  position: sticky;
+  top: -4px; /* o recuo do nav: sem isto a lista aparece numa fresta acima do título */
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 10px 0 6px;
+  background: var(--bg);
+}
+
+nav .head h2 {
+  flex: 1;
+  margin: 0;
+}
+
+nav .copy {
+  width: 100%;
+}
+
+/* Seleção: a caixa fica à esquerda, por cima da linha, que recua para dar lugar a ela. */
+nav .picking li {
+  position: relative;
+}
+
+nav .picking input {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+}
+
+/* A caixa da pasta não tem rótulo clicável em volta: a área de toque passa do desenho. */
+nav .picking input::after {
+  content: "";
+  position: absolute;
+  inset: -7px;
+}
+
+nav .picking :is(.row, summary) {
+  padding-left: 32px;
+  cursor: pointer;
 }
 
 nav .pending {

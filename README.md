@@ -22,6 +22,7 @@
 - **Cita a origem**: cada item leva o horário da fala, e um clique abre a transcrição naquele ponto.
 - **Salva em Markdown** compatível com Obsidian, com busca em todas as reuniões e tarefas marcáveis.
 - **Responde perguntas** sobre as suas reuniões e, durante a chamada, sugere respostas num painel flutuante.
+- **Leva o contexto para outro agente**: selecione reuniões ou pastas inteiras, clique em **Copiar contexto** e cole no Claude Code ou em outro agente que leia os arquivos do seu computador.
 
 ## Instalar
 
