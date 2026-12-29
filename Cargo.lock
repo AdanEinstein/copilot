@@ -285,7 +285,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "audio"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "cpal",
@@ -720,7 +720,7 @@ checksum = "9885fa71e26b8ab7855e2ec7cae6e9b380edff76cd052e07c683a0319d51b3a2"
 
 [[package]]
 name = "copilot"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -3372,7 +3372,7 @@ checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
 
 [[package]]
 name = "probe"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "audio",
@@ -4137,7 +4137,7 @@ checksum = "ff7589a1859b09232522bb9edf076ca7fcf14ded96685d3fa629db73023ffbb7"
 
 [[package]]
 name = "store"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -4176,7 +4176,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "stt"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "audio",
