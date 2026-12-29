@@ -28,7 +28,7 @@ Sucesso: parar a gravação gera a nota sem outra ação; cada item da nota leva
 
 ## Operating Context
 
-- Janela principal (1180×760, mínimo 820×520): lista de reuniões, nota aberta (resumo, itens, transcrição) e a coluna do Copiloto (chat, briefing do dia, configuração).
+- Janela principal (1180×760, mínimo 820×520): lista de reuniões em pastas e subpastas, nota aberta (resumo, itens, transcrição) e a coluna do Copiloto (chat, briefing do dia, configuração).
 - Painel flutuante durante a gravação, sempre no topo: "Sugerir resposta" e "Explicar tela", com resposta em streaming.
 - Bandeja do sistema: iniciar, indicador de gravação; `--hidden` abre só na bandeja.
 - Ciclo: gravar (só por clique ou atalho) → pausar/retomar/descartar → parar → transcrição → extração → nota salva na pasta configurada.

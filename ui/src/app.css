@@ -539,6 +539,38 @@ nav small {
   color: var(--muted);
 }
 
+/* Pasta: a mesma linha da reunião, com a seta do `summary`; o conteúdo recua junto de um fio. */
+nav summary {
+  margin: 0 0 2px;
+  padding: 6px 9px 6px 4px;
+  border-radius: 6px;
+  font-size: 14px;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+nav summary::before {
+  flex: none;
+}
+
+nav summary:hover {
+  background: var(--hover);
+}
+
+nav summary small {
+  margin-left: auto;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+nav details > ul {
+  margin: 0 0 6px 8px;
+  padding-left: 4px;
+  border-left: 1px solid var(--line);
+}
+
 nav .pending {
   margin-bottom: 8px;
 }
@@ -591,6 +623,12 @@ article > p {
   padding: 10px 12px;
   border: 1px solid var(--edge);
   border-radius: 8px;
+}
+
+.confirm .field,
+.confirm .picks {
+  flex-basis: 100%;
+  margin: 0;
 }
 
 .confirm p {

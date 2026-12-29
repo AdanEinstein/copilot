@@ -16,7 +16,7 @@
   type Meta = { path: string; date: string; start: string; title: string };
   type Hit = { path: string; block: number | null; date: string; title: string; text: string }; // block: fala de origem, quando o trecho é uma fala
   type Pending = { name: string; started: string; minutes: number }; // started: AAAA-MM-DD HH:MM
-  type Config = { notes_dir: string; model_quality: string; model_live: string; stt_model: string; glossary: string[]; audio_retention_days: number; live_transcription: boolean; hotkey_record: string; hotkey_suggest: string; hotkey_explain: string; panel_hidden_from_share: boolean; screen_context: boolean; screen_interval_secs: number; connectors: unknown[]; claude_connectors: boolean; trusted_tools: string[]; onboarded: boolean };
+  type Config = { notes_dir: string; oldest_first: boolean; model_quality: string; model_live: string; stt_model: string; glossary: string[]; audio_retention_days: number; live_transcription: boolean; hotkey_record: string; hotkey_suggest: string; hotkey_explain: string; panel_hidden_from_share: boolean; screen_context: boolean; screen_interval_secs: number; connectors: unknown[]; claude_connectors: boolean; trusted_tools: string[]; onboarded: boolean };
   /// Pergunta do agente que só o usuário responde: confirmação ou campo seguro.
   type Ask = { id: number; kind: "confirm" | "secret"; title: string; lines: string[]; allow_always?: boolean };
   type Message = { role: "user" | "assistant"; text: string; meta?: string };
@@ -62,6 +62,9 @@
   const strips: HTMLElement[] = [];
   let elapsed = $state(0);
   let notes = $state<Meta[]>([]);
+  let expanded = $state<string[]>(JSON.parse(localStorage.getItem("pastas") ?? "[]")); // pastas abertas na lista: sobrevivem à janela fechada
+  let moving = $state(false); // o formulário de pasta da nota aberta
+  let folder = $state(""); // pasta digitada nele
   let unreadable = $state(false); // a pasta das notas não abriu: diferente de vazia
   let current = $state<{ path: string; note: Note } | null>(null);
   let highlight = $state<number | null>(null);
@@ -101,6 +104,12 @@
   const stamp = (s: number, long: boolean) => (long ? clock(s) : clock(s).slice(3));
   const day = (iso: string) => iso.split("-").reverse().join("/");
   const source = (path: string) => path.replace(/^.*\//, "").replace(/\.md$/, "");
+  /// Pasta da nota, sem o `Reuniões/` de fora; vazia se ela não está em nenhuma.
+  const folderOf = (path: string) => path.replace(/^Reuniões\//, "").split("/").slice(0, -1).join("/");
+  /// A pasta e as que a contêm: "A/B" → ["A", "A/B"].
+  const lineage = (f: string) => f.split("/").filter(Boolean).map((_, i, all) => all.slice(0, i + 1).join("/"));
+  // ponytail: as pastas saem das notas, então uma pasta vazia não aparece. Listar do disco se alguém sentir falta.
+  const folders = $derived([...new Set(notes.flatMap((n) => lineage(folderOf(n.path))))].sort((a, b) => a.localeCompare(b, "pt-BR", { numeric: true })));
   const calm = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
   const focus = (el: HTMLElement) => el.focus();
 
@@ -135,6 +144,29 @@
     notes = list ?? [];
   }
 
+  function toggle(f: string, on: boolean) {
+    if (on === expanded.includes(f)) return;
+    expanded = on ? [...expanded, f] : expanded.filter((x) => x !== f);
+    localStorage.setItem("pastas", JSON.stringify(expanded));
+  }
+
+  /// Leva a nota aberta para a pasta digitada; o núcleo cria a que não existir.
+  async function move(path: string) {
+    const moved = await run<string>("note_move", { path, folder });
+    if (moved === undefined) return; // o formulário fica aberto, com o erro à vista
+    await refresh();
+    if (current?.path !== path) return;
+    await open(moved);
+    await stay();
+  }
+
+  /// Fecha o formulário de pasta e devolve o foco ao botão que o abriu.
+  async function stay() {
+    moving = false;
+    await tick();
+    document.querySelector<HTMLElement>('[data-trigger="move"]')?.focus();
+  }
+
   /// Gravações que ficaram sem nota. Núcleo antigo não tem o comando: trata como nenhuma.
   async function refreshPending() {
     pending = await invoke<Pending[]>("sessions_pending").catch(() => []);
@@ -148,11 +180,15 @@
 
   /// Abre a nota. Com `block` é o salto da citação: rola até a fala, acende o trecho e guarda de onde saiu.
   async function open(path: string, block?: number) {
+    // Citação feita antes de a nota mudar de pasta: o nome do arquivo continua o mesmo.
+    if (!notes.some((n) => n.path === path)) path = notes.find((n) => source(n.path) === source(path))?.path ?? path;
     const note = await run<Note>("note_get", { path });
     if (!note) return;
     const from = current && block !== undefined ? { path: current.path, title: current.note.title, top: article?.scrollTop ?? 0 } : null;
     const swapped = current?.path !== path;
     if (swapped && armed === "replace") armed = "";
+    if (swapped) moving = false;
+    lineage(folderOf(path)).forEach((f) => toggle(f, true)); // a nota aberta fica à vista na lista
     current = { path, note };
     highlight = null; // apaga antes de acender: o mesmo trecho pisca de novo
     await tick();
@@ -250,6 +286,7 @@
     const last = chat[chat.length - 1];
     if (reply) {
       last.text = reply.text;
+      refresh(); // a conversa pode ter mudado a pasta das notas ou a ordem da lista
       if (import.meta.env.DEV) last.meta = `primeiro token ${reply.ttft_ms ?? "?"} ms · total ${reply.duration_ms} ms`;
     } else if (last.text) last.text += "\n(resposta interrompida)";
     else {
@@ -292,7 +329,7 @@
     };
   };
 
-  /// Esc fecha só a camada de cima: pergunta, Ajustes, confirmação armada, destaque. Tecla segurada não fecha duas.
+  /// Esc fecha só a camada de cima: pergunta, Ajustes, confirmação armada, formulário de pasta, destaque. Tecla segurada não fecha duas.
   function escape(e: KeyboardEvent) {
     if (e.key !== "Escape") return;
     if (asks.length || config) e.preventDefault(); // quem fecha o diálogo é esta função, não o navegador
@@ -300,6 +337,7 @@
     if (asks.length) answer(false);
     else if (config) config = null;
     else if (armed) disarm();
+    else if (moving) stay();
     else highlight = origin = null;
   }
 
@@ -421,6 +459,23 @@
   {#each parts(text) as p}{#if p.cite}{const c = $derived(p.cite)}<button class="cite" aria-label="Abrir a origem em {source(c.path)}" title={source(c.path)} onclick={() => open(c.path, c.block)}>origem</button>{:else if p.bold}<strong>{p.bold}</strong>{:else}{p.text}{/if}{/each}
 {/snippet}
 
+<!-- Um nível da lista: as subpastas, em ordem alfabética, e depois as reuniões, na ordem escolhida nos Ajustes. -->
+{#snippet level(parent: string)}
+  {#each folders.filter((f) => f.slice(0, Math.max(0, f.lastIndexOf("/"))) === parent) as f (f)}
+    <li>
+      <details open={expanded.includes(f)} ontoggle={(e) => toggle(f, e.currentTarget.open)}>
+        <summary>{f.split("/").pop()} <small>{notes.filter((n) => lineage(folderOf(n.path)).includes(f)).length}</small></summary>
+        <ul>{@render level(f)}</ul>
+      </details>
+    </li>
+  {/each}
+  {#each notes.filter((n) => folderOf(n.path) === parent) as n (n.path)}
+    <li>
+      <button class="row" aria-current={current?.path === n.path ? "true" : undefined} onclick={() => open(n.path)}><small>{day(n.date)} · {n.start}</small>{n.title}</button>
+    </li>
+  {/each}
+{/snippet}
+
 <!-- Confirmação em dois cliques, sem diálogo nativo da webview.
      "Manter" ocupa o lugar do gatilho: um duplo clique não apaga nada. -->
 {#snippet confirm(label: string, act: () => void, off = false, small = false)}
@@ -512,13 +567,9 @@
     {:else}
       <h2>Reuniões</h2>
       <ul>
-        {#each notes as n (n.path)}
-          <li>
-            <button class="row" aria-current={current?.path === n.path ? "true" : undefined} onclick={() => open(n.path)}><small>{day(n.date)} · {n.start}</small>{n.title}</button>
-          </li>
-        {:else}
+        {#if notes.length}{@render level("")}{:else}
           <li class="empty">{unreadable ? "Não consegui ler a pasta das notas. Confira o caminho em Ajustes." : "Nenhuma nota ainda. Grave uma reunião para começar."}</li>
-        {/each}
+        {/if}
       </ul>
       {#if pending.length}
         <h2>Gravações sem nota</h2>
@@ -563,8 +614,35 @@
       <div class="actions">
         <button class="small" onclick={() => run("note_open", { path, obsidian: true })}>Abrir no Obsidian</button>
         <button class="small" onclick={() => run("note_open", { path, obsidian: false })}>Abrir arquivo</button>
+        <button
+          class="small"
+          data-trigger="move"
+          aria-expanded={moving}
+          disabled={working || reextracting === path}
+          onclick={() => {
+            moving = !moving;
+            folder = folderOf(path);
+          }}>Mover para pasta</button>
         <button class="small" data-trigger="replace" disabled={working || !!reextracting || armed === "replace"} onclick={() => (armed = "replace")}>{reextracting === path ? "Gerando…" : "Gerar de novo"}</button>
       </div>
+      {#if moving}
+        <form
+          class="confirm"
+          onsubmit={(e) => {
+            e.preventDefault();
+            move(path);
+          }}
+        >
+          <label class="field"><span>Pasta</span><input bind:value={folder} placeholder="Projeto/Fase 0" {@attach focus} /><small>A pasta que não existir é criada. Use / para subpastas. Em branco, a reunião fica fora de pastas.</small></label>
+          {#if folders.length}
+            <div class="picks" role="group" aria-label="Pastas que já existem">
+              {#each folders as f}<button type="button" class="small" aria-pressed={folder === f} onclick={() => (folder = f)}>{f}</button>{/each}
+            </div>
+          {/if}
+          <button type="button" class="small" onclick={stay}>Cancelar</button>
+          <button class="small" disabled={working || reextracting === path}>Mover</button>
+        </form>
+      {/if}
       {#if armed === "replace"}
         <div class="confirm">
           <p>Gerar de novo substitui o resumo e os itens. Seções que você escreveu à mão no arquivo são removidas; uma cópia fica guardada.</p>
@@ -674,6 +752,13 @@
           <legend>Notas</legend>
           <!-- svelte-ignore a11y_autofocus -->
           <label class="field"><span>Pasta das notas</span><input bind:value={config.notes_dir} autofocus /><small>Pode ficar dentro do seu vault do Obsidian.</small></label>
+          <label class="field">
+            <span>Ordem das reuniões</span>
+            <select bind:value={config.oldest_first}>
+              <option value={false}>Mais recentes primeiro</option>
+              <option value={true}>Mais antigas primeiro</option>
+            </select>
+          </label>
           <label class="field"><span>Glossário</span><input bind:value={glossary} /><small>Nomes, projetos e siglas que a transcrição erra, separados por vírgula.</small></label>
           <label class="field"><span>Apagar o áudio bruto depois de (dias)</span><input type="number" min="0" bind:value={config.audio_retention_days} /></label>
         </fieldset>

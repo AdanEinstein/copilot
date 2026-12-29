@@ -52,6 +52,8 @@ pub(crate) struct Connector {
 pub(crate) struct Config {
     /// Pasta das notas (dentro do seu vault do Obsidian, se quiser).
     notes_dir: String,
+    /// Lista de reuniões da mais antiga para a mais nova.
+    oldest_first: bool,
     /// Extração pós-reunião e chat.
     model_quality: String,
     /// Ações ao vivo (Fase 2).
@@ -85,6 +87,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             notes_dir: String::new(),
+            oldest_first: false,
             model_quality: "claude-opus-5-6".into(),
             model_live: "claude-haiku-5-5".into(),
             stt_model: stt::DEFAULT_MODEL.into(),
@@ -337,8 +340,12 @@ fn start(app: &AppHandle) -> Result<()> {
                     if gone.load(Relaxed) {
                         return;
                     }
-                    let _ = emitter.emit("live-segment", json!({ "secs": s.start as u64, "speaker": speaker(s.track), "text": s.text }));
-                    out.lock().unwrap().push(s);
+                    let last = {
+                        let mut segments = out.lock().unwrap();
+                        segments.push(s);
+                        last_heard(&segments)
+                    };
+                    let _ = emitter.emit("live-heard", last);
                 })
             });
             release_memory();
@@ -916,9 +923,25 @@ fn session_delete(app: AppHandle, name: String) -> Cmd<()> {
 #[tauri::command(async)]
 fn notes_list(app: AppHandle) -> Cmd<Vec<NoteMeta>> {
     let st = app.state::<State>();
+    let oldest_first = st.cfg.lock().unwrap().oldest_first;
     let store = st.store.lock().unwrap();
     store.sync().map_err(text)?; // pega o que foi editado fora do app
-    store.list().map_err(text)
+    let mut notes = store.list().map_err(text)?;
+    if oldest_first {
+        notes.reverse();
+    }
+    Ok(notes)
+}
+
+/// Muda a nota de pasta. `folder` é relativa a `Reuniões/`, e a que não existir é criada. Devolve o caminho novo.
+#[tauri::command(async)]
+fn note_move(app: AppHandle, path: String, folder: String) -> Cmd<String> {
+    let st = app.state::<State>();
+    // O pipeline guarda o caminho da nota que está gerando: mudá-la no meio deixaria duas.
+    if st.busy.load(Relaxed) {
+        return Err("espere a nota em andamento ficar pronta para mudar de pasta".into());
+    }
+    st.store.lock().unwrap().move_to(&path, &folder).map_err(text)
 }
 
 /// Resultado da busca na lista de notas. `block` só existe quando o trecho é uma fala.
@@ -1055,6 +1078,18 @@ fn note_open(app: AppHandle, path: String, obsidian: bool) -> Cmd<()> {
 
 // ---------- ações ao vivo ----------
 
+fn spoken(s: &stt::Segment) -> Value {
+    json!({ "secs": s.start as u64, "speaker": speaker(s.track), "text": s.text })
+}
+
+/// As últimas falas para o painel, sem eco e em ordem, como vão para a nota. Vai a lista inteira, e não só
+/// a fala nova: a que acabou de fechar pode ter começado antes de outra ou revelar que a anterior era eco.
+fn last_heard(segments: &[stt::Segment]) -> Vec<Value> {
+    // O eco fica a segundos da fala que o causou: 20 trechos bastam, e a reunião longa não pesa.
+    let merged = stt::merge(segments[segments.len().saturating_sub(20)..].to_vec());
+    merged[merged.len().saturating_sub(3)..].iter().map(spoken).collect()
+}
+
 /// Últimos `LIVE_WINDOW` segundos de fala (já sem eco) e o instante atual da reunião.
 fn live_window(st: &State) -> Result<(Vec<Value>, u64)> {
     let session = st.session.lock().unwrap();
@@ -1063,7 +1098,7 @@ fn live_window(st: &State) -> Result<(Vec<Value>, u64)> {
     let merged = stt::merge(segments);
     // O "agora" é o fim da última fala: o relógio das falas para durante as pausas.
     let now = merged.last().map_or(0.0, |s| s.end);
-    let lines = merged.iter().filter(|s| s.end > now - LIVE_WINDOW).map(|s| json!({ "secs": s.start as u64, "speaker": speaker(s.track), "text": s.text })).collect();
+    let lines = merged.iter().filter(|s| s.end > now - LIVE_WINDOW).map(spoken).collect();
     Ok((lines, now as u64))
 }
 
@@ -1751,6 +1786,7 @@ pub fn run() {
             notes_search,
             item_set_done,
             note_get,
+            note_move,
             note_reextract,
             note_open,
             update_check,
@@ -1857,6 +1893,18 @@ mod tests {
         assert!(!inherits(old, item(Kind::Task, "Marcar reunião", false, &[5])), "outro item");
         assert!(!inherits(item(Kind::Task, "Enviar proposta", false, &[3]), item(Kind::Task, "Enviar proposta", false, &[3])), "antigo em aberto");
         assert!(!inherits(item(Kind::Task, "a", true, &[]), item(Kind::Task, "b", false, &[])), "listas vazias não são a mesma origem");
+    }
+
+    #[test]
+    fn panel_shows_speech_like_the_note() {
+        let seg = |track, start: f64, end: f64, text: &str| stt::Segment { track, start, end, text: text.into() };
+        let shown = |segments: &[stt::Segment]| -> Vec<String> { last_heard(segments).iter().map(|l| format!("{}: {}", l["speaker"].as_str().unwrap(), l["text"].as_str().unwrap())).collect() };
+        // Na ordem em que fecham: o eco chega antes da fala que o causou, e uma fala curta antes da longa que começou primeiro.
+        let mut segments = vec![seg(Track::Mic, 10.2, 13.0, "a gente move o deploy"), seg(Track::Mic, 15.0, 16.0, "fechado"), seg(Track::System, 10.0, 17.0, "A gente move o deploy pra quinta, combinado?")];
+        assert_eq!(shown(&segments), ["Outros: A gente move o deploy pra quinta, combinado?", "Eu: fechado"]);
+        segments.extend([seg(Track::System, 20.0, 21.0, "Ótimo."), seg(Track::Mic, 22.0, 23.0, "até mais")]);
+        assert_eq!(shown(&segments), ["Eu: fechado", "Outros: Ótimo.", "Eu: até mais"], "só as três últimas");
+        assert!(shown(&[]).is_empty());
     }
 
     #[test]

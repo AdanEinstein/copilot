@@ -404,17 +404,36 @@ impl Store {
 
     /// Grava a nota em `Reuniões/` e indexa, sem nunca sobrescrever outra. Devolve o caminho relativo.
     pub fn save(&self, note: &Note) -> Result<String> {
-        let rel = self.free_name(&file_base(note));
+        let rel = self.free_name(&format!("{ROOT}/{}", file_name(note)));
         self.write(&rel, &note.to_markdown())?;
         self.sync()?;
         Ok(rel)
     }
 
-    /// Regrava a nota `old`. Se o título mudou, o arquivo muda de nome; a antiga só é
+    /// Leva a nota para `folder`, dentro de `Reuniões/` ("Projeto X/Fase 0"; vazia é a raiz), criando as pastas
+    /// que faltarem e sem nunca sobrescrever outra nota. Devolve o caminho novo.
+    pub fn move_to(&self, path: &str, folder: &str) -> Result<String> {
+        check_path(path)?;
+        let dir = folder_path(folder)?;
+        let (from, name) = path.rsplit_once('/').unwrap_or(("", path));
+        if from == dir {
+            return Ok(path.into());
+        }
+        if !self.dir.join(path).is_file() {
+            bail!("a nota não está mais em {path}");
+        }
+        std::fs::create_dir_all(self.dir.join(&dir)).with_context(|| format!("criando a pasta {dir}"))?;
+        let rel = self.free_name(&format!("{dir}/{}", name.strip_suffix(".md").unwrap_or(name)));
+        std::fs::rename(self.dir.join(path), self.dir.join(&rel)).with_context(|| format!("movendo {path}"))?;
+        self.sync()?;
+        Ok(rel)
+    }
+
+    /// Regrava a nota `old`, na mesma pasta. Se o título mudou, o arquivo muda de nome; a antiga só é
     /// removida depois de a nova estar gravada.
     pub fn replace(&self, old: &str, note: &Note) -> Result<String> {
         check_path(old)?;
-        let base = file_base(note);
+        let base = format!("{}{}", &old[..old.rfind('/').map_or(0, |i| i + 1)], file_name(note));
         // `old` com sufixo ` (N)` já é um nome desta nota: não muda de lugar.
         let keep = old.strip_prefix(&base).is_some_and(|rest| {
             rest == ".md" || rest.strip_prefix(" (").and_then(|r| r.strip_suffix(").md")).is_some_and(|n| n.parse::<u32>().is_ok())
@@ -578,12 +597,30 @@ impl Store {
     }
 }
 
-/// Caminho relativo da nota, sem a extensão.
-fn file_base(note: &Note) -> String {
-    let mut title: String = note.title.chars().filter(|c| !c.is_control() && !r#"/\:*?"<>|#^[]"#.contains(*c)).take(120).collect();
+/// Pasta das reuniões, dentro da pasta das notas.
+const ROOT: &str = "Reuniões";
+/// Não cabem em nome de arquivo no Windows ou quebram as citações `[[nota#^s31]]`.
+const FORBIDDEN: &str = r#"/\:*?"<>|#^[]"#;
+
+/// Pasta digitada ("Projeto X/Fase 0") → caminho relativo, dentro de `Reuniões/`.
+fn folder_path(folder: &str) -> Result<String> {
+    let mut path = ROOT.to_string();
+    for part in folder.split(['/', '\\']).map(str::trim).filter(|p| !p.is_empty()) {
+        // Ponto no começo é pasta oculta, que o `walk` pula: a nota sumiria da lista. No fim, o Windows o descarta.
+        if part.starts_with('.') || part.ends_with('.') || part.chars().any(|c| c.is_control() || FORBIDDEN.contains(c)) {
+            bail!("a pasta \"{part}\" não pode começar nem terminar com ponto, nem ter : * ? \" < > | # ^ [ ]");
+        }
+        path += &format!("/{part}");
+    }
+    Ok(path)
+}
+
+/// Nome do arquivo da nota, sem a pasta e a extensão.
+fn file_name(note: &Note) -> String {
+    let mut title: String = note.title.chars().filter(|c| !c.is_control() && !FORBIDDEN.contains(*c)).take(120).collect();
     // O sistema limita o nome a 255 bytes; sobra espaço para data, ` (N)` e `.md.tmp`.
     title.truncate(title.floor_char_boundary(180));
-    format!("Reuniões/{} {} {}", note.date, note.start.replace(':', ""), title.trim())
+    format!("{} {} {}", note.date, note.start.replace(':', ""), title.trim())
 }
 
 /// `path` vem de fora (modelo, interface): só nota `.md` relativa, dentro da pasta de notas.
@@ -738,6 +775,43 @@ mod tests {
         assert!(vault.join(&long).exists() && long.rsplit('/').next().unwrap().len() <= 255, "{} bytes", long.len());
         // Nenhum temporário sobra.
         assert!(std::fs::read_dir(vault.join("Reuniões")).unwrap().all(|e| e.unwrap().path().extension().is_some_and(|x| x == "md")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn move_to_folders_keeps_every_note() {
+        let dir = temp();
+        let vault = dir.join("vault");
+        let store = Store::open(&vault, &dir.join("data/index.sqlite")).unwrap();
+        let (a, b) = (store.save(&sample()).unwrap(), store.save(&Note { title: "Outra".into(), ..sample() }).unwrap());
+        let name = a.strip_prefix("Reuniões/").unwrap();
+
+        // Cria pasta e subpasta; o índice acompanha, e mover para onde já está não faz nada.
+        let moved = store.move_to(&a, " Projeto X / Fase 0/").unwrap();
+        assert_eq!(moved, format!("Reuniões/Projeto X/Fase 0/{name}"));
+        assert!(!vault.join(&a).exists() && vault.join(&moved).exists());
+        assert_eq!(store.move_to(&moved, "Projeto X/Fase 0").unwrap(), moved);
+        assert_eq!(store.search("runbook segunda", 20).unwrap().iter().filter(|h| h.path == moved).count(), 3);
+
+        // Homônima no destino: ganha sufixo, não sobrescreve.
+        let twin = store.move_to(&store.save(&sample()).unwrap(), "Projeto X/Fase 0").unwrap();
+        assert!(twin.ends_with(" (2).md") && vault.join(&moved).exists() && vault.join(&twin).exists());
+
+        // "Gerar de novo" não tira a nota da pasta, mude o título ou não.
+        assert_eq!(store.replace(&moved, &sample()).unwrap(), moved);
+        let renamed = store.replace(&moved, &Note { title: "Novo".into(), ..sample() }).unwrap();
+        assert!(renamed.starts_with("Reuniões/Projeto X/Fase 0/") && renamed.ends_with("Novo.md") && !vault.join(&moved).exists());
+
+        // De volta para fora das pastas.
+        assert_eq!(store.move_to(&renamed, "").unwrap(), format!("Reuniões/{}", renamed.rsplit('/').next().unwrap()));
+
+        // Nada sai de `Reuniões/`, nem vira pasta oculta, nem quebra citação; e o erro não mexe na nota.
+        for bad in ["..", "a/../../b", "C:", ".oculta", "fim.", "a#b", "a[b]", "a\nb"] {
+            assert!(store.move_to(&b, bad).is_err(), "aceitou {bad:?}");
+        }
+        assert!(store.move_to("../x.md", "a").is_err() && store.move_to("Reuniões/sumiu.md", "a").is_err());
+        assert!(vault.join(&b).exists() && !vault.join("Reuniões/a").exists());
+        assert_eq!(store.list().unwrap().len(), 3);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

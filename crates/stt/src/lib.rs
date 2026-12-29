@@ -133,6 +133,8 @@ impl Transcriber {
     /// As trilhas podem vir intercaladas; cada uma tem seu VAD.
     pub fn run(&self, chunks: impl IntoIterator<Item = PcmChunk>, mut on_segment: impl FnMut(Segment)) -> Result<()> {
         let mut vads: [Option<(VoiceActivityDetector, u64)>; 2] = [None, None];
+        // Amostra em que começou a fala dos outros que ainda não fechou.
+        let mut talking: Option<u64> = None;
         for chunk in chunks {
             let slot = &mut vads[chunk.track as usize];
             if slot.is_none() {
@@ -141,19 +143,29 @@ impl Transcriber {
             }
             let (vad, base) = slot.as_ref().unwrap();
             vad.accept_waveform(&chunk.samples);
-            self.drain(vad, *base, chunk.track, &mut on_segment);
+            if chunk.track == Track::System {
+                talking = if vad.detected() { talking.or(Some(chunk.start)) } else { None };
+            }
+            self.drain(vad, *base, chunk.track, talking, &mut on_segment);
         }
         for (track, slot) in Track::ALL.into_iter().zip(&vads) {
             if let Some((vad, base)) = slot {
                 vad.flush();
-                self.drain(vad, *base, track, &mut on_segment);
+                self.drain(vad, *base, track, None, &mut on_segment);
             }
         }
         Ok(())
     }
 
-    fn drain(&self, vad: &VoiceActivityDetector, base: u64, track: Track, on_segment: &mut impl FnMut(Segment)) {
+    /// Transcreve o que o VAD fechou. O trecho do microfone que se sobrepõe à fala dos outros ainda aberta (`talking`)
+    /// espera na fila: pode ser eco da caixa de som, e só a fala deles, depois de fechada, permite saber (`merge`).
+    /// Sem isto o eco aparecia ao vivo como "Eu".
+    // ponytail: quem fala por cima dos outros só aparece quando eles pausam (até ~12 s); AEC resolveria.
+    fn drain(&self, vad: &VoiceActivityDetector, base: u64, track: Track, talking: Option<u64>, on_segment: &mut impl FnMut(Segment)) {
         while let Some(speech) = vad.front() {
+            if track == Track::Mic && talking.is_some_and(|since| base + (speech.start() + speech.n() as i64) as u64 > since) {
+                return;
+            }
             let stream = self.recognizer.create_stream();
             stream.accept_waveform(RATE as i32, speech.samples());
             self.recognizer.decode(&stream);

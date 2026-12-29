@@ -89,6 +89,7 @@ fn show(value: &Value) -> String {
 fn label(key: &str) -> &str {
     match key {
         "notes_dir" => "Pasta das notas",
+        "oldest_first" => "Reuniões mais antigas primeiro",
         "glossary" => "Glossário",
         "model_quality" => "Modelo das notas e do chat",
         "model_live" => "Modelo das ações ao vivo",

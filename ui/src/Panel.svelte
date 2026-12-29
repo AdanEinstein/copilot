@@ -70,7 +70,8 @@
         error = e.payload.error ?? "";
       }),
       listen<{ state: string }>("status", (e) => (recorder = e.payload.state)),
-      listen<Spoken>("live-segment", (e) => (heard = [...heard.slice(-2), e.payload])),
+      // Vem a lista pronta: uma fala nova pode mudar a ordem ou tirar um eco que já estava na tela.
+      listen<Spoken[]>("live-heard", (e) => (heard = e.payload)),
     ];
     invoke<{ state: string }>("status").then((s) => (recorder = s.state)).catch(() => {});
     invoke<{ hotkey_suggest: string; hotkey_explain: string }>("config_get").then((c) => (keys = { suggest: c.hotkey_suggest, explain: c.hotkey_explain })).catch(() => {});

@@ -51,7 +51,10 @@ const older = {
     { id: 2, secs: 3725, speaker: "Eu", text: "A migração do banco fica para depois; eu escrevo a proposta em janeiro." },
   ],
 };
-const all = [{ path, ...note }, older];
+// Terceira nota, já numa subpasta.
+const filed = { ...older, path: "Reuniões/Projeto Pagamentos/Fase 0/2026-12-10 0900 Abertura do projeto.md", title: "Abertura do projeto", date: "2026-12-10", start: "09:00" };
+const all = [{ path, ...note }, older, filed]; // da mais nova para a mais antiga
+let config = { notes_dir: "~/Documentos/Copilot", oldest_first: false, model_quality: "claude-opus-5-6", model_live: "claude-haiku-5-5", stt_model: "parakeet", glossary: ["Azure DevOps", "runbook"], audio_retention_days: 7, live_transcription: true, hotkey_record: "Ctrl+Shift+F7", hotkey_suggest: "Ctrl+Shift+F8", hotkey_explain: "Ctrl+Shift+F9", panel_hidden_from_share: true, screen_context: false, screen_interval_secs: 30, connectors: [], claude_connectors: false, trusted_tools: ["mcp__jira__create_ticket"], onboarded: true };
 
 mockIPC(
   async (cmd, args) => {
@@ -74,11 +77,18 @@ mockIPC(
         pending = [];
         return;
       case "config_set":
+        config = (args as { config: typeof config }).config;
         return [];
       case "chat_interrupt":
         return;
       case "notes_list":
-        return all.map((n) => ({ path: n.path, date: n.date, start: n.start, title: n.title }));
+        return (config.oldest_first ? all.toReversed() : all).map((n) => ({ path: n.path, date: n.date, start: n.start, title: n.title }));
+      case "note_move": {
+        const { path, folder } = args as { path: string; folder: string };
+        if (folder.includes("#")) throw `a pasta "${folder}" não pode ter #`; // um erro, para ver o formulário com ele
+        const found = all.find((n) => n.path === path)!;
+        return (found.path = ["Reuniões", ...folder.split("/").filter(Boolean), path.split("/").pop()].join("/"));
+      }
       case "note_get":
         return all.find((n) => n.path === (args as { path: string }).path);
       case "item_set_done": {
@@ -98,7 +108,7 @@ mockIPC(
         await wait(1200);
         return status("idle", path);
       case "config_get":
-        return { notes_dir: "~/Documentos/Copilot", model_quality: "claude-opus-5-6", model_live: "claude-haiku-5-5", stt_model: "parakeet", glossary: ["Azure DevOps", "runbook"], audio_retention_days: 7, live_transcription: true, hotkey_record: "Ctrl+Shift+F7", hotkey_suggest: "Ctrl+Shift+F8", hotkey_explain: "Ctrl+Shift+F9", panel_hidden_from_share: true, screen_context: false, screen_interval_secs: 30, connectors: [], claude_connectors: false, trusted_tools: ["mcp__jira__create_ticket"], onboarded: true };
+        return config;
       case "asks_pending":
         return [];
       case "ask_reply":

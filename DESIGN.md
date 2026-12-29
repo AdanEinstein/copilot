@@ -215,6 +215,8 @@ Folha com Borda de Controle, 6px de canto, 6px 9px. Marcador de exemplo em Tinta
 ### List rows
 Linha da lista de reuniões e dos resultados de busca: sem borda, 6px 9px. Sob o cursor, Tinta de Passagem; a escolhida, Tinta de Escolha com `aria-current`.
 
+Pasta: `<details>` nativo com a mesma linha, em peso 600, a seta à esquerda e a contagem de reuniões à direita em Meta. O conteúdo recua junto de um fio de Pauta. Pastas vêm antes das reuniões, em ordem alfabética.
+
 ### Recording indicator
 Ponto de 10px em Coral da Logo que pulsa (opacidade, 1,2s) enquanto grava. Em pausa vira um anel de 2px em Tinta Apagada, sem preenchimento. Ao lado, o estado em negrito e o cronômetro em algarismos tabulares.
 
